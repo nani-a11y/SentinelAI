@@ -28,7 +28,15 @@ ENV/
 
 # Environment Variables
 .env
+.env.*
+!.env.example
+!.env.production.example
 *.env.local
+
+# TLS Certificates & Private Keys
+*.pem
+*.key
+*.crt
 
 # Testing and Coverage
 .pytest_cache/

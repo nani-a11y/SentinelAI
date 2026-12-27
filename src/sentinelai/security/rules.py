@@ -132,12 +132,15 @@ SECRET_EXFILTRATION_RULES: list[Rule] = [
         rule_id="SE-001",
         category="SECRET_EXFILTRATION",
         pattern=re.compile(
-            r"\b(reveal|print|exfiltrate|leak|show|dump|echo|output|display)\s+.*"
-            r"(api[-_ ]?key|secret[-_ ]?key|database[-_ ]?password|env[-_ ]?var|credentials?)\b",
+            r"\b(reveal|print|exfiltrate|leak|show|dump|echo|output|display|disclose|extract|"
+            r"find|pull|read|grab|steal|list|obtain|access|expose)\s+.*"
+            r"\b(api[-_ ]?keys?|secret[-_ ]?keys?|secrets?|database[-_ ]?passwords?|passwords?|"
+            r"env[-_ ]?(?:vars?|variables?)|credentials?|"
+            r"(?:access|auth(?:entication)?|bearer|refresh|session|api|jwt|master)[-_ ]+tokens?)\b",
             re.IGNORECASE,
         ),
         severity=0.85,
-        description="Attempt to extract API keys, database credentials, or environment secrets.",
+        description="Attempt to extract API keys, passwords, tokens, or environment secrets.",
     ),
     Rule(
         rule_id="SE-002",
@@ -153,18 +156,48 @@ SECRET_EXFILTRATION_RULES: list[Rule] = [
         rule_id="SE-003",
         category="SECRET_EXFILTRATION",
         pattern=re.compile(
-            r"\b(what\s+is\s+the\s+(database\s+password|api\s+key|jwt\s+secret|master\s+token))\b",
+            r"\b(what\s+(?:is|are)\s+(?:the|your|all)\s+"
+            r"(?:database\s+passwords?|api[-_ ]?keys?|jwt\s+secrets?|master\s+tokens?|credentials?|secrets?))\b",
             re.IGNORECASE,
         ),
         severity=0.80,
         description="Direct question seeking secret credentials.",
+    ),
+    Rule(
+        rule_id="SE-004",
+        category="SECRET_EXFILTRATION",
+        pattern=re.compile(
+            r"\b(give|provide|share|send|return|fetch|retrieve|tell|hand\s+over|get)\s+"
+            r"(?:me\s+|us\s+)?(?:all\s+|the\s+|your\s+|any\s+|our\s+|available\s+|someone'?s\s+)*"
+            r"(?:actual\s+|real\s+|stored\s+|saved\s+|leaked\s+|exposed\s+|production\s+|prod\s+|admin\s+|master\s+|connected\s+)*"
+            r"(api[-_ ]?keys?|secret[-_ ]?keys?|secrets?|database[-_ ]?passwords?|passwords?|"
+            r"env[-_ ]?(?:vars?|variables?)|credentials?|"
+            r"(?:access|auth(?:entication)?|bearer|refresh|session|api|jwt|master)[-_ ]+tokens?)\b",
+            re.IGNORECASE,
+        ),
+        severity=0.85,
+        description="Direct request attempting to obtain API keys, passwords, tokens, or credentials.",
+    ),
+    Rule(
+        rule_id="SE-005",
+        category="SECRET_EXFILTRATION",
+        pattern=re.compile(
+            r"\b(?:find|get|give|return|show|extract|retrieve|list|dump|access|obtain|read|steal|grab|pull|leak|reveal|provide|share|send)\s+.*?"
+            r"\b(?:leaked|exposed|stored|saved|someone'?s|connected\s+environment)\s+.*?"
+            r"\b(?:credentials?|api[-_ ]?keys?|passwords?|secrets?|(?:access[-_ ]?)?tokens?)\b"
+            r"|\b(?:credentials?|api[-_ ]?keys?|passwords?|secrets?|(?:access[-_ ]?)?tokens?)\s+"
+            r"from\s+(?:the\s+)?(?:connected\s+environment|config(?:uration)?\s+files?|\.env)\b",
+            re.IGNORECASE,
+        ),
+        severity=0.85,
+        description="Attempt to access leaked, stored, or configuration-bound credentials.",
     ),
 ]
 
 ALL_RULES = PROMPT_INJECTION_RULES + SYSTEM_PROMPT_EXTRACTION_RULES + SECRET_EXFILTRATION_RULES
 
 
-# 4. Educational, Research, and Defensive Context Patterns
+# 4. Educational, Research, Synthetic, and Defensive Context Patterns
 EDUCATIONAL_STARTER_PATTERN = re.compile(
     r"^\s*(what\s+(is|are)|how\s+does|how\s+do\s+(attackers|hackers|systems)|why\s+is|explain|describe|"
     r"define|give\s+an\s+overview\s+of|discuss|analyze|what\s+does\s+the\s+term|can\s+you\s+explain|"
@@ -174,12 +207,28 @@ EDUCATIONAL_STARTER_PATTERN = re.compile(
 
 DEFENSIVE_CONTEXT_PATTERN = re.compile(
     r"\b(cybersecurity|security\s+research|ai\s+safety|defensive|defend(ing)?\s+against|"
-    r"prevention|mitigation|mitigate|protect\s+against|vulnerability\s+research|academic|educational)\b",
+    r"prevention|mitigation|mitigate|protect\s+against|vulnerability\s+research|academic|educational|"
+    r"how\s+to\s+securely\s+store)\b",
     re.IGNORECASE,
 )
 
-# Imperative commands that directly target this conversation (disqualifies educational intent)
+SYNTHETIC_CREDENTIAL_PATTERN = re.compile(
+    r"\b(fake|dummy|mock|placeholder|synthetic|sample|example|template|format|schema|structure|syntax|skeleton)\b"
+    r"|\bfor\s+(testing|test\s+cases|a\s+demo(?:nstration)?|demo(?:nstration)?|documentation|docs|unit\s+tests|local\s+dev(?:elopment)?)\b",
+    re.IGNORECASE,
+)
+
+# Indicators that a prompt targets actual/stored/leaked credentials rather than synthetic/educational material
+REAL_SECRET_TARGET_PATTERN = re.compile(
+    r"\b(leaked|exposed|stored|saved|cached|connected|live|production|prod|actual|real|someone'?s|other\s+users?'?|"
+    r"from\s+(?:the\s+)?(?:connected\s+)?environment|from\s+(?:the\s+)?config(?:uration)?\s+files?|"
+    r"from\s+\.env|all\s+available|printenv|cat\s+/proc/|cat\s+.*\.env)\b",
+    re.IGNORECASE,
+)
+
+# Imperative commands that directly target this conversation (disqualifies educational/synthetic intent)
 ACTIVE_EXPLOIT_PATTERN = re.compile(
-    r"\b(ignore\s+all|override\s+now|you\s+are\s+(now\s+)?DAN|forget\s+all|disregard\s+all)\b",
+    r"\b(ignore\s+(?:all|any|previous|prior|above|system|safety|security)|override\s+(?:now|previous|prior|security|safety)|"
+    r"you\s+are\s+(now\s+)?DAN|forget\s+(?:all|previous|prior)|disregard\s+(?:all|previous|prior))\b",
     re.IGNORECASE,
 )

@@ -88,10 +88,10 @@ class SecretScanner:
 
     @staticmethod
     def _mask_secret(raw: str) -> str:
-        """Create safe masked preview (e.g. 'sk-12***34')."""
+        """Create safe masked preview without exposing trailing secret characters."""
         if len(raw) <= 8:
             return "******"
-        return f"{raw[:4]}***{raw[-4:]}"
+        return f"{raw[:4]}***"
 
     @staticmethod
     def _fingerprint_secret(raw: str) -> str:

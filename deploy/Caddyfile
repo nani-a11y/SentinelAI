@@ -1,0 +1,22 @@
+# SentinelAI TLS Reverse Proxy Configuration (Caddy v2)
+# Requires PUBLIC_DOMAIN environment variable (e.g. PUBLIC_DOMAIN=api.yourdomain.tld)
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates and redirects HTTP -> HTTPS.
+
+{$PUBLIC_DOMAIN} {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy sentinelai:8000 {
+        # Flush immediately so Server-Sent Events (SSE) streams forward without buffering
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+}
