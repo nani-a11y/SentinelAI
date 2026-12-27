@@ -32,11 +32,15 @@ _MCP_HEADERS = {
 
 
 def _ut_key(server_id: str, tool_name: str) -> str:
-    return f"ut_{hashlib.sha256(f'{server_id}\0{tool_name}'.encode('utf-8')).hexdigest()[:32]}"
+    payload = f"{server_id}\0{tool_name}".encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:32]
+    return f"ut_{digest}"
 
 
 def _ur_key(server_id: str, uri: str) -> str:
-    return f"ur_{hashlib.sha256(f'{server_id}\0{uri}'.encode('utf-8')).hexdigest()[:32]}"
+    payload = f"{server_id}\0{uri}".encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:32]
+    return f"ur_{digest}"
 
 
 def _mcp_rpc(

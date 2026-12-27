@@ -265,11 +265,13 @@ def create_mcp_server() -> MCPServer:
         return guard_res.sanitized_content
 
     def _canonical_upstream_tool_key(server_id: str, tool_name: str) -> str:
-        digest = hashlib.sha256(f"{server_id}\0{tool_name}".encode("utf-8")).hexdigest()[:32]
+        payload = f"{server_id}\0{tool_name}".encode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()[:32]
         return f"ut_{digest}"
 
     def _canonical_upstream_resource_key(server_id: str, uri: str) -> str:
-        digest = hashlib.sha256(f"{server_id}\0{uri}".encode("utf-8")).hexdigest()[:32]
+        payload = f"{server_id}\0{uri}".encode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()[:32]
         return f"ur_{digest}"
 
     @mcp.tool(
