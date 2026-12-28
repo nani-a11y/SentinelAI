@@ -314,6 +314,14 @@ def emit_security_event(
     # Record into event store
     _global_event_store.add_event(event)
 
+    # Bridge into Phase 6 SecurityMonitoringService safely (never break gateway on monitoring error)
+    try:
+        from sentinelai.monitoring.service import get_monitoring_service
+
+        get_monitoring_service().ingest_security_event(event)
+    except Exception as exc:
+        logger.debug("Phase 6 monitoring ingest skipped safely: %s", type(exc).__name__)
+
     log_level = logging.WARNING if action.upper() == "BLOCKED" else logging.INFO
     logger.log(
         log_level,
