@@ -5,7 +5,7 @@ import time
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from sentinelai.proxy.exceptions import (
@@ -22,6 +22,7 @@ from sentinelai.schemas.chat import (
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
+from sentinelai.security.authorization import AuthService, get_auth_service
 from sentinelai.security.engine import SecurityEngine, get_security_engine
 from sentinelai.security.health_safety import (
     HealthSafetyEngine,
@@ -123,6 +124,7 @@ def get_chat_pii_scanner() -> PIIScanner:
 )
 async def create_chat_completion(
     request: ChatCompletionRequest,
+    authorization: str | None = Header(default=None),
     router_instance: LLMRouter = Depends(get_router),
     security_engine: SecurityEngine = Depends(get_security_engine),
     secret_scanner: SecretScanner = Depends(get_chat_secret_scanner),
@@ -130,6 +132,7 @@ async def create_chat_completion(
     pii_scanner: PIIScanner = Depends(get_chat_pii_scanner),
     output_guard: OutputGuard = Depends(get_output_guard),
     health_safety_engine: HealthSafetyEngine = Depends(get_health_safety_engine),
+    auth_service: AuthService = Depends(get_auth_service),
 ) -> Any:
     """Handle chat completion request in standard JSON or SSE streaming format."""
     # 1. Inspect request through Input Security Engine before provider routing
@@ -171,21 +174,32 @@ async def create_chat_completion(
                         details={
                             "types": list({s.secret_type for s in detected_secrets}),
                             "count": len(detected_secrets),
-                            "masked_previews": [s.masked_preview for s in detected_secrets],
                         },
                     )
 
     # 4. Tool Authorization Check
     if request.tools:
+        verified_principal = auth_service.authenticate_bearer_token(authorization)
         for tool_def in request.tools:
             name = None
+            tool_args = None
             if isinstance(tool_def, dict):
                 if tool_def.get("type") == "function" and isinstance(tool_def.get("function"), dict):
                     name = tool_def["function"].get("name")
+                    tool_args = tool_def["function"].get("arguments")
                 else:
                     name = tool_def.get("name")
+                    tool_args = tool_def.get("arguments")
+            if isinstance(tool_args, str):
+                tool_args = {"raw": tool_args}
+            elif not isinstance(tool_args, dict):
+                tool_args = None
             if name:
-                auth_res = tool_authorizer.authorize(tool_name=name)
+                auth_res = tool_authorizer.authorize(
+                    tool_name=name,
+                    arguments=tool_args,
+                    verified_principal=verified_principal,
+                )
                 if not auth_res.is_authorized:
                     raise UnauthorizedToolError(
                         message=f"Tool declaration rejected: {auth_res.reason}",
