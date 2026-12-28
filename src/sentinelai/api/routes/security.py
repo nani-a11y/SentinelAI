@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from sentinelai.policy import get_policy_engine
 from sentinelai.security.authorization import (
     UNAUTHORIZED_CREDENTIAL_MESSAGE,
     AuthService,
@@ -700,3 +701,65 @@ async def test_prompt(
             "pii_detected": len(pii_found),
         },
     )
+
+
+@router.get("/policies")
+async def list_active_policies(
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
+) -> dict[str, Any]:
+    """Read-only endpoint returning active policy set metadata and rules."""
+    if not principal.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    policy_set = get_policy_engine().registry.get_policy_set()
+    return {
+        "schema_version": policy_set.schema_version,
+        "policy_set_id": policy_set.policy_set_id,
+        "version": policy_set.version,
+        "description": policy_set.description,
+        "default_protected_outcome": policy_set.default_protected_outcome.value,
+        "rule_count": len(policy_set.rules),
+        "rules": [r.model_dump() for r in policy_set.rules],
+    }
+
+
+@router.get("/policies/status")
+async def get_policy_engine_status(
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
+) -> dict[str, Any]:
+    """Read-only policy engine health, active version, and decision counter."""
+    if not principal.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    registry = get_policy_engine().registry
+    policy_set = registry.get_policy_set()
+    return {
+        "status": "healthy",
+        "policy_set_id": policy_set.policy_set_id,
+        "version": policy_set.version,
+        "enabled_rules": sum(1 for r in policy_set.rules if r.enabled),
+        "total_rules": len(policy_set.rules),
+        "recorded_decisions": registry.decision_count(),
+    }
+
+
+@router.get("/policies/decisions")
+async def list_policy_decisions(
+    limit: int = 50,
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
+) -> dict[str, Any]:
+    """Read-only endpoint returning recent sanitized policy decisions."""
+    if not principal.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    decisions = get_policy_engine().registry.list_decisions(limit=limit)
+    return {
+        "count": len(decisions),
+        "decisions": [d.model_dump() for d in decisions],
+    }

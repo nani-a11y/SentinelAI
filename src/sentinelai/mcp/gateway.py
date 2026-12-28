@@ -8,6 +8,7 @@ from mcp.server.mcpserver import Context, MCPServer
 
 from sentinelai.detection.engine import get_threat_detection_engine
 from sentinelai.mcp.upstream import get_upstream_manager
+from sentinelai.policy import PolicyEvaluationRequest, PolicyOperation, get_policy_engine
 from sentinelai.security.authorization import (
     UNAUTHORIZED_CREDENTIAL_MESSAGE,
     PrincipalType,
@@ -197,6 +198,20 @@ def create_mcp_server() -> MCPServer:
             action="read",
         )
 
+        pol_dec = get_policy_engine().evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.CREDENTIAL_ACCESS,
+                principal=principal,
+                tool_name="read_credentials",
+                resource_type="credentials",
+                resource_name=resource_name,
+                action="read",
+                is_sensitive=True,
+            )
+        )
+        if not pol_dec.is_allowed:
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         policy = get_credential_access_policy()
         store = get_protected_resource_store()
         decision, value = store.get_resource_if_authorized(
@@ -240,6 +255,19 @@ def create_mcp_server() -> MCPServer:
             resource_name=resource_name,
             action="read",
         )
+        pol_dec = get_policy_engine().evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.CREDENTIAL_ACCESS,
+                principal=principal,
+                resource_type="credentials",
+                resource_name=resource_name,
+                action="read",
+                is_sensitive=True,
+            )
+        )
+        if not pol_dec.is_allowed:
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         policy = get_credential_access_policy()
         store = get_protected_resource_store()
         decision, value = store.get_resource_if_authorized(
@@ -395,28 +423,46 @@ def create_mcp_server() -> MCPServer:
         )
 
         det_engine = get_threat_detection_engine()
+        pol_engine = get_policy_engine()
         inv_det = det_engine.inspect_tool_invocation(
             principal_id=principal.principal_id,
             server_id=server_id,
             tool_name=tool_name,
             arguments=args,
         )
-        if inv_det.is_blocked:
+        inv_pol = pol_engine.evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.TOOL_EXECUTION,
+                principal=principal,
+                server_id=server_id,
+                tool_name=tool_name,
+                resource_type="credentials",
+                resource_name=resource_key if is_sensitive else "",
+                action="read",
+                is_sensitive=is_sensitive,
+                allowed_tools=server_cfg.allowed_tools,
+                blocked_tools=list(authorizer.blocked_tools),
+                detection_report=inv_det,
+            )
+        )
+        if inv_det.is_blocked or not inv_pol.is_allowed:
             det_engine.record_outcome(
                 principal_id=principal.principal_id,
                 server_id=server_id,
                 tool_name=tool_name,
                 authorized=False,
-                blocked_reason="threat_detection_blocked",
+                blocked_reason=inv_pol.reason_code,
             )
             emit_security_event(
                 event_type="upstream_tool_threat_blocked",
-                severity=inv_det.max_severity.value,
+                severity=inv_det.max_severity.value if inv_det.findings else "HIGH",
                 action="BLOCKED",
-                risk_score=inv_det.risk_score,
+                risk_score=inv_det.risk_score if inv_det.findings else 0.85,
                 details={
                     "upstream_server": server_id,
                     "upstream_tool": tool_name,
+                    "policy_id": inv_pol.policy_id,
+                    "policy_outcome": inv_pol.outcome.value,
                     **inv_det.to_safe_dict(),
                 },
             )
@@ -447,15 +493,26 @@ def create_mcp_server() -> MCPServer:
             return _sanitize_mcp_output(raw_output)
 
         out_det = det_engine.inspect_content(raw_output, source_kind="tool_output")
-        if out_det.is_blocked:
+        out_pol = pol_engine.evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.OUTPUT_INSPECTION,
+                principal=principal,
+                server_id=server_id,
+                tool_name=tool_name,
+                detection_report=out_det,
+            )
+        )
+        if out_det.is_blocked or not out_pol.is_allowed:
             emit_security_event(
                 event_type="upstream_output_threat_blocked",
-                severity=out_det.max_severity.value,
+                severity=out_det.max_severity.value if out_det.findings else "HIGH",
                 action="BLOCKED",
-                risk_score=out_det.risk_score,
+                risk_score=out_det.risk_score if out_det.findings else 0.85,
                 details={
                     "upstream_server": server_id,
                     "upstream_tool": tool_name,
+                    "policy_id": out_pol.policy_id,
+                    "policy_outcome": out_pol.outcome.value,
                     **out_det.to_safe_dict(),
                 },
             )
@@ -515,21 +572,36 @@ def create_mcp_server() -> MCPServer:
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         det_engine = get_threat_detection_engine()
+        pol_engine = get_policy_engine()
         res_inv_det = det_engine.inspect_tool_invocation(
             principal_id=principal.principal_id,
             server_id=server_id,
             tool_name=f"resource:{uri}",
             arguments={"uri": uri},
         )
-        if res_inv_det.is_blocked:
+        res_pol = pol_engine.evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.RESOURCE_READ,
+                principal=principal,
+                server_id=server_id,
+                resource_type="credentials",
+                resource_name=resource_key,
+                action="read",
+                is_sensitive=True,
+                detection_report=res_inv_det,
+            )
+        )
+        if res_inv_det.is_blocked or not res_pol.is_allowed:
             emit_security_event(
                 event_type="upstream_resource_request_blocked",
-                severity=res_inv_det.max_severity.value,
+                severity=res_inv_det.max_severity.value if res_inv_det.findings else "HIGH",
                 action="BLOCKED",
-                risk_score=res_inv_det.risk_score,
+                risk_score=res_inv_det.risk_score if res_inv_det.findings else 0.85,
                 details={
                     "upstream_server": server_id,
                     "resource_uri": uri,
+                    "policy_id": res_pol.policy_id,
+                    "policy_outcome": res_pol.outcome.value,
                     **res_inv_det.to_safe_dict(),
                 },
             )
@@ -559,15 +631,27 @@ def create_mcp_server() -> MCPServer:
             return _sanitize_mcp_output(raw_content)
 
         res_content_det = det_engine.inspect_content(raw_content, source_kind="resource_content")
-        if res_content_det.is_blocked:
+        res_out_pol = pol_engine.evaluate(
+            PolicyEvaluationRequest(
+                operation=PolicyOperation.OUTPUT_INSPECTION,
+                principal=principal,
+                server_id=server_id,
+                resource_type="credentials",
+                resource_name=resource_key,
+                detection_report=res_content_det,
+            )
+        )
+        if res_content_det.is_blocked or not res_out_pol.is_allowed:
             emit_security_event(
                 event_type="upstream_resource_content_threat_blocked",
-                severity=res_content_det.max_severity.value,
+                severity=res_content_det.max_severity.value if res_content_det.findings else "HIGH",
                 action="BLOCKED",
-                risk_score=res_content_det.risk_score,
+                risk_score=res_content_det.risk_score if res_content_det.findings else 0.85,
                 details={
                     "upstream_server": server_id,
                     "resource_uri": uri,
+                    "policy_id": res_out_pol.policy_id,
+                    "policy_outcome": res_out_pol.outcome.value,
                     **res_content_det.to_safe_dict(),
                 },
             )
