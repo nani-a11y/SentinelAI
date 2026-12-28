@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator
@@ -8,6 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from sentinelai.api.routes.agents import router as agents_router
 from sentinelai.api.routes.chat import router as chat_router
@@ -30,6 +32,17 @@ UI_CSP_POLICY = (
     "img-src 'self' data:; "
     "style-src 'self' 'unsafe-inline'; "
     "script-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+CONSOLE_CSP_POLICY = (
+    "default-src 'self'; "
+    "img-src 'self' data:; "
+    "style-src 'self'; "
+    "script-src 'self'; "
     "connect-src 'self'; "
     "object-src 'none'; "
     "frame-ancestors 'none'; "
@@ -113,6 +126,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
         if request.url.path in UI_HTML_PATHS:
             response.headers.setdefault("Content-Security-Policy", UI_CSP_POLICY)
+        elif request.url.path.startswith("/console"):
+            response.headers.setdefault("Content-Security-Policy", CONSOLE_CSP_POLICY)
+
+        if request.url.path.startswith("/v1/monitoring") or request.url.path.startswith("/v1/auth"):
+            response.headers.setdefault("Cache-Control", "no-store")
 
         # Emit HSTS over HTTPS or TLS-terminating reverse proxy
         forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
@@ -154,6 +172,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     mcp_server = create_mcp_server()
     app.state.mcp_server = mcp_server
     app.mount("/mcp", create_mcp_http_app(mcp_server))
+
+    console_dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if (console_dist_dir / "index.html").is_file():
+        app.mount(
+            "/console",
+            StaticFiles(directory=str(console_dist_dir), html=True),
+            name="security-console",
+        )
 
     @app.get("/", tags=["Root"])
     async def root() -> dict[str, Any]:
