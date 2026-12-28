@@ -20,6 +20,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field
 
 from sentinelai.detection.engine import get_threat_detection_engine
+from sentinelai.policy import PolicyEvaluationRequest, PolicyOperation, get_policy_engine
 from sentinelai.security.context_scanner import ContextSecurityScanner
 from sentinelai.security.engine import get_security_engine
 from sentinelai.security.events import emit_security_event
@@ -595,9 +596,18 @@ class UpstreamMCPManager:
                     input_schema=schema_dict,
                     annotations=annotations_dict,
                 )
-                if det_report.should_quarantine or det_report.is_blocked:
+                pol_dec = get_policy_engine().evaluate(
+                    PolicyEvaluationRequest(
+                        operation=PolicyOperation.TOOL_DISCOVERY,
+                        server_id=server_id,
+                        tool_name=t.name,
+                        allowed_tools=config.allowed_tools,
+                        detection_report=det_report,
+                    )
+                )
+                if not pol_dec.is_allowed or det_report.should_quarantine or det_report.is_blocked:
                     is_q = True
-                    q_reason = det_report.summary
+                    q_reason = det_report.summary or pol_dec.explanation
                     emit_security_event(
                         event_type="upstream_tool_metadata_quarantined",
                         severity=det_report.max_severity.value,
@@ -607,6 +617,8 @@ class UpstreamMCPManager:
                         details={
                             "upstream_server": server_id,
                             "item_id": t.name,
+                            "policy_id": pol_dec.policy_id,
+                            "policy_outcome": pol_dec.outcome.value,
                             **det_report.to_safe_dict(),
                         },
                     )
@@ -645,9 +657,18 @@ class UpstreamMCPManager:
                     name=r_name,
                     description=r_desc,
                 )
-                if res_det.should_quarantine or res_det.is_blocked:
+                res_pol = get_policy_engine().evaluate(
+                    PolicyEvaluationRequest(
+                        operation=PolicyOperation.RESOURCE_DISCOVERY,
+                        server_id=server_id,
+                        resource_name=uri_str,
+                        allowed_resources=config.allowed_resources,
+                        detection_report=res_det,
+                    )
+                )
+                if not res_pol.is_allowed or res_det.should_quarantine or res_det.is_blocked:
                     is_rq = True
-                    rq_reason = res_det.summary
+                    rq_reason = res_det.summary or res_pol.explanation
                     emit_security_event(
                         event_type="upstream_resource_metadata_quarantined",
                         severity=res_det.max_severity.value,
@@ -657,6 +678,8 @@ class UpstreamMCPManager:
                         details={
                             "upstream_server": server_id,
                             "item_id": uri_str,
+                            "policy_id": res_pol.policy_id,
+                            "policy_outcome": res_pol.outcome.value,
                             **res_det.to_safe_dict(),
                         },
                     )
