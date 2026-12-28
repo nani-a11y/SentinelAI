@@ -1,0 +1,54 @@
+services:
+  sentinelai:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: sentinelai-gateway
+    env_file:
+      - path: ../.env.production
+        required: false
+    environment:
+      ENVIRONMENT: production
+      DEBUG: "false"
+      TRUST_PROXY_HEADERS: "true"
+      FORWARDED_ALLOW_IPS: "*"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8000"
+    restart: unless-stopped
+    networks:
+      - sentinelai_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: sentinelai-tls-proxy
+    depends_on:
+      sentinelai:
+        condition: service_healthy
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN to your verified custom domain before starting Caddy}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    networks:
+      - sentinelai_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  sentinelai_net:
+    driver: bridge

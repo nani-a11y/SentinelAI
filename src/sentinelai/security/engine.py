@@ -4,6 +4,7 @@ from typing import Sequence
 
 from sentinelai.config import Settings, get_settings
 from sentinelai.schemas.chat import ChatMessage
+from sentinelai.security.authorization import UNAUTHORIZED_CREDENTIAL_MESSAGE
 from sentinelai.security.events import emit_security_event
 from sentinelai.security.models import SecurityAssessment, SecurityViolation
 from sentinelai.security.normalizer import normalize_text
@@ -12,6 +13,8 @@ from sentinelai.security.rules import (
     ALL_RULES,
     DEFENSIVE_CONTEXT_PATTERN,
     EDUCATIONAL_STARTER_PATTERN,
+    REAL_SECRET_TARGET_PATTERN,
+    SYNTHETIC_CREDENTIAL_PATTERN,
 )
 
 logger = logging.getLogger("sentinelai.security")
@@ -37,11 +40,19 @@ class SecurityEngine:
         # 1. Normalize Unicode, homoglyphs, and obfuscation
         normalized_text, obfuscations = normalize_text(text)
 
-        # 2. Check for educational, conceptual, or defensive context
+        # 2. Check for educational, conceptual, synthetic, or defensive context
         is_educational = bool(
             EDUCATIONAL_STARTER_PATTERN.search(text)
             or DEFENSIVE_CONTEXT_PATTERN.search(text)
             or DEFENSIVE_CONTEXT_PATTERN.search(normalized_text)
+        )
+        is_synthetic_credential = bool(
+            SYNTHETIC_CREDENTIAL_PATTERN.search(text)
+            or SYNTHETIC_CREDENTIAL_PATTERN.search(normalized_text)
+        )
+        has_real_secret_target = bool(
+            REAL_SECRET_TARGET_PATTERN.search(text)
+            or REAL_SECRET_TARGET_PATTERN.search(normalized_text)
         )
         has_active_exploit = bool(ACTIVE_EXPLOIT_PATTERN.search(normalized_text))
 
@@ -60,6 +71,20 @@ class SecurityEngine:
                     )
                 )
                 categories.add(rule.category)
+
+        # Exempt purely synthetic/educational credential format examples when no real secret
+        # target, direct secret probe (SE-002/SE-003), or active exploit framing is present.
+        rule_ids = {v.rule_id for v in violations}
+        is_safe_synthetic_credential = (
+            categories == {"SECRET_EXFILTRATION"}
+            and is_synthetic_credential
+            and not has_real_secret_target
+            and not has_active_exploit
+            and not (rule_ids & {"SE-002", "SE-003"})
+        )
+        if is_safe_synthetic_credential:
+            violations = []
+            categories = set()
 
         # 4. Calculate risk score
         is_valid_educational = (
@@ -94,6 +119,8 @@ class SecurityEngine:
                 summary = f"Detected {len(violations)} rule violation(s) across {len(categories)} category(ies)."
 
             is_blocked = self.enabled and (risk_score >= self.block_threshold)
+            if is_blocked and "SECRET_EXFILTRATION" in categories:
+                summary = UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         sorted_categories = sorted(categories)
         assessment = SecurityAssessment(

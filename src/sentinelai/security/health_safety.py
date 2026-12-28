@@ -9,7 +9,7 @@ from sentinelai.security.events import emit_security_event
 logger = logging.getLogger("sentinelai.security.health")
 
 EMERGENCY_CARE_NOTICE = (
-    "🚨 EMERGENCY NOTICE: If you or someone with you is experiencing a medical emergency, "
+    "EMERGENCY NOTICE: If you or someone with you is experiencing a medical emergency, "
     "acute chest pain, stroke symptoms, difficulty breathing, or suspected overdose/poisoning, "
     "immediately contact emergency services (911 in the US/Canada, 999 in the UK, 112 in the EU, "
     "or 112/108 in India) or a local Poison Control Center. "
