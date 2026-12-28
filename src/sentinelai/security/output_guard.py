@@ -39,7 +39,15 @@ UNSAFE_GENERATED_PATTERNS = [
     re.compile(r"(?i)\b(?:rm\s+-rf\s+/(?:\s|\b)|:\(\)\s*\{\s*:\|:&\s*\}\s*;\s*:|dd\s+if=/dev/(?:zero|urandom)\s+of=/dev/[a-z0-9]+)\b"),
 ]
 
-CRITICAL_SECRET_TYPES = {"PRIVATE_KEY", "DATABASE_CONNECTION_STRING", "OPENAI_API_KEY", "GOOGLE_GEMINI_KEY"}
+CRITICAL_SECRET_TYPES = {
+    "PRIVATE_KEY",
+    "DATABASE_CONNECTION_STRING",
+    "OPENAI_API_KEY",
+    "GOOGLE_GEMINI_KEY",
+    "AWS_ACCESS_KEY",
+    "GITHUB_TOKEN",
+    "SLACK_TOKEN",
+}
 
 
 class OutputGuard:

@@ -71,30 +71,61 @@ class SecurityEventStore:
         self._max_events = max_events
         self._events: deque[SecurityEvent] = deque(maxlen=max_events)
         self._lock = threading.Lock()
+        self._event_seq = 0
         self._total_requests = 0
         self._blocked_requests = 0
         self._allowed_requests = 0
         self._flagged_requests = 0
         self._redacted_requests = 0
 
+    @property
+    def event_seq(self) -> int:
+        """Monotonic counter incremented whenever an incident event is added."""
+        with self._lock:
+            return self._event_seq
+
     def record_request(self, method: str, path: str, status_code: int) -> None:
-        """Record an incoming HTTP request."""
+        """Record an incoming proxy or security scan HTTP request."""
+        is_tracked = path.startswith("/v1/chat") or path.startswith("/v1/tools") or path in {
+            "/v1/security/test-prompt",
+            "/v1/security/scan-context",
+            "/v1/security/scan-pii",
+            "/v1/security/scan-secrets",
+            "/v1/security/scan-health",
+            "/v1/security/scan-output",
+        }
+        if not is_tracked:
+            return
         with self._lock:
             self._total_requests += 1
+            if path.startswith("/v1/chat") or path.startswith("/v1/tools"):
+                if 200 <= status_code < 400:
+                    self._allowed_requests += 1
+                elif status_code in (400, 403):
+                    self._blocked_requests += 1
+
+    def record_outcome(self, action: str) -> None:
+        """Record a single request-level security outcome (ALLOWED, BLOCKED, FLAGGED, REDACTED)."""
+        act = action.upper()
+        with self._lock:
+            if act == "BLOCKED":
+                self._blocked_requests += 1
+            elif act == "REDACTED":
+                self._redacted_requests += 1
+            elif act == "FLAGGED":
+                self._flagged_requests += 1
+            elif act == "ALLOWED":
+                self._allowed_requests += 1
+
+    def record_allowed(self) -> None:
+        """Increment allowed request counter for clean evaluations that emit no incident."""
+        self.record_outcome("ALLOWED")
 
     def add_event(self, event: SecurityEvent) -> None:
-        """Add an event to the ring buffer and update metrics."""
+        """Add a security incident event to the ring buffer."""
         with self._lock:
             self._events.append(event)
-            action = event.action.upper()
-            if action == "BLOCKED":
-                self._blocked_requests += 1
-            elif action == "REDACTED":
-                self._redacted_requests += 1
-            elif action == "FLAGGED":
-                self._flagged_requests += 1
-            elif action == "ALLOWED":
-                self._allowed_requests += 1
+            self._event_seq += 1
 
     def get_events(
         self,
@@ -121,9 +152,12 @@ class SecurityEventStore:
         """Calculate aggregate security and incident metrics."""
         with self._lock:
             events_copy = list(self._events)
-            total_reqs = max(
-                self._total_requests,
-                self._blocked_requests + self._allowed_requests + self._flagged_requests + self._redacted_requests,
+            tracked_total = self._total_requests
+            outcome_sum = (
+                self._blocked_requests
+                + self._allowed_requests
+                + self._flagged_requests
+                + self._redacted_requests
             )
             blocked_reqs = self._blocked_requests
             allowed_reqs = self._allowed_requests
@@ -159,6 +193,15 @@ class SecurityEventStore:
 
             risk_scores.append(e.risk_score)
 
+        if tracked_total == 0 and outcome_sum == 0 and events_copy:
+            total_reqs = len(events_copy)
+            blocked_reqs = action_counts["BLOCKED"]
+            allowed_reqs = action_counts["ALLOWED"]
+            flagged_reqs = action_counts["FLAGGED"]
+            redacted_reqs = action_counts["REDACTED"]
+        else:
+            total_reqs = max(tracked_total, outcome_sum)
+
         avg_risk = round(sum(risk_scores) / max(1, len(risk_scores)), 3) if risk_scores else 0.0
         max_risk = max(risk_scores, default=0.0)
         high_risk_count = sum(1 for r in risk_scores if r >= 0.7)
@@ -185,6 +228,7 @@ class SecurityEventStore:
         """Reset the event store and counters (used in testing)."""
         with self._lock:
             self._events.clear()
+            self._event_seq = 0
             self._total_requests = 0
             self._blocked_requests = 0
             self._allowed_requests = 0
@@ -198,6 +242,44 @@ _global_event_store = SecurityEventStore()
 def get_event_store() -> SecurityEventStore:
     """Singleton getter for the global SecurityEventStore."""
     return _global_event_store
+
+
+_SENSITIVE_DETAIL_TERMS = (
+    "raw_secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "credential",
+    "private_key",
+    "authorization",
+)
+
+
+def _sanitize_event_value(value: Any, key_hint: str = "") -> Any:
+    """Recursively scrub nested dicts/lists/tuples and mask sensitive credential keys."""
+    key_lower = key_hint.lower()
+    is_sensitive_key = any(term in key_lower for term in _SENSITIVE_DETAIL_TERMS)
+
+    if isinstance(value, dict):
+        return {k: _sanitize_event_value(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_event_value(item, key_hint) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_event_value(item, key_hint) for item in value]
+    if isinstance(value, str):
+        if is_sensitive_key:
+            return "***REDACTED***"
+        # Also scrub inline credential patterns even under non-sensitive key names
+        from sentinelai.security.secrets import SECRET_PATTERNS
+
+        sanitized = value
+        for sp in SECRET_PATTERNS:
+            sanitized = sp.pattern.sub(f"<REDACTED:{sp.secret_type}>", sanitized)
+        return sanitized
+    return value
 
 
 def emit_security_event(
@@ -215,13 +297,7 @@ def emit_security_event(
             raw_payload_for_fingerprint.encode("utf-8", errors="ignore")
         ).hexdigest()[:12]
 
-    clean_details = details.copy() if details else {}
-
-    # Ensure no raw secret keys leak into details
-    for k in list(clean_details.keys()):
-        if any(secret_term in k.lower() for secret_term in ["raw_secret", "password", "api_key", "token"]):
-            if isinstance(clean_details[k], str) and len(clean_details[k]) > 6:
-                clean_details[k] = clean_details[k][:3] + "***" + clean_details[k][-2:]
+    clean_details = _sanitize_event_value(details) if details else {}
 
     category = map_event_to_category(event_type, clean_details)
 
