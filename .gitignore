@@ -59,3 +59,9 @@ htmlcov/
 # Frontend (Node / Vite)
 frontend/node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Documentation Website (VitePress)
+docs-site/node_modules/
+docs-site/docs/.vitepress/dist/
+docs-site/docs/.vitepress/cache/
