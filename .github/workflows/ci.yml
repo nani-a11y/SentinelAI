@@ -67,3 +67,27 @@ jobs:
 
       - name: Verify Production Build
         run: npm run build
+
+  docs:
+    name: Docs (VitePress Build & Link Check)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs-site
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: Install Docs Dependencies
+        run: npm ci
+
+      - name: Build Documentation Website
+        run: npm run docs:build
