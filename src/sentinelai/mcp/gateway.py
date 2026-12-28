@@ -6,6 +6,7 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 
+from sentinelai.detection.engine import get_threat_detection_engine
 from sentinelai.mcp.upstream import get_upstream_manager
 from sentinelai.security.authorization import (
     UNAUTHORIZED_CREDENTIAL_MESSAGE,
@@ -393,6 +394,34 @@ def create_mcp_server() -> MCPServer:
             action="read",
         )
 
+        det_engine = get_threat_detection_engine()
+        inv_det = det_engine.inspect_tool_invocation(
+            principal_id=principal.principal_id,
+            server_id=server_id,
+            tool_name=tool_name,
+            arguments=args,
+        )
+        if inv_det.is_blocked:
+            det_engine.record_outcome(
+                principal_id=principal.principal_id,
+                server_id=server_id,
+                tool_name=tool_name,
+                authorized=False,
+                blocked_reason="threat_detection_blocked",
+            )
+            emit_security_event(
+                event_type="upstream_tool_threat_blocked",
+                severity=inv_det.max_severity.value,
+                action="BLOCKED",
+                risk_score=inv_det.risk_score,
+                details={
+                    "upstream_server": server_id,
+                    "upstream_tool": tool_name,
+                    **inv_det.to_safe_dict(),
+                },
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         auth_res = authorizer.authorize_upstream_tool(
             server_id=server_id,
             tool_name=tool_name,
@@ -402,6 +431,13 @@ def create_mcp_server() -> MCPServer:
             canonical_resource_name=resource_key,
             allowed_tools=server_cfg.allowed_tools,
         )
+        det_engine.record_outcome(
+            principal_id=principal.principal_id,
+            server_id=server_id,
+            tool_name=tool_name,
+            authorized=auth_res.is_authorized,
+            blocked_reason=auth_res.status,
+        )
         if not auth_res.is_authorized:
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
@@ -409,6 +445,21 @@ def create_mcp_server() -> MCPServer:
         ok, raw_output = await manager.call_tool(server_id, tool_name, arguments=args)
         if not ok:
             return _sanitize_mcp_output(raw_output)
+
+        out_det = det_engine.inspect_content(raw_output, source_kind="tool_output")
+        if out_det.is_blocked:
+            emit_security_event(
+                event_type="upstream_output_threat_blocked",
+                severity=out_det.max_severity.value,
+                action="BLOCKED",
+                risk_score=out_det.risk_score,
+                details={
+                    "upstream_server": server_id,
+                    "upstream_tool": tool_name,
+                    **out_det.to_safe_dict(),
+                },
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         # Scan and sanitize upstream output before returning to caller
         out_eval = get_output_guard().inspect_and_sanitize(raw_output)
@@ -463,6 +514,27 @@ def create_mcp_server() -> MCPServer:
         if not principal.is_authenticated:
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
+        det_engine = get_threat_detection_engine()
+        res_inv_det = det_engine.inspect_tool_invocation(
+            principal_id=principal.principal_id,
+            server_id=server_id,
+            tool_name=f"resource:{uri}",
+            arguments={"uri": uri},
+        )
+        if res_inv_det.is_blocked:
+            emit_security_event(
+                event_type="upstream_resource_request_blocked",
+                severity=res_inv_det.max_severity.value,
+                action="BLOCKED",
+                risk_score=res_inv_det.risk_score,
+                details={
+                    "upstream_server": server_id,
+                    "resource_uri": uri,
+                    **res_inv_det.to_safe_dict(),
+                },
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         policy = get_credential_access_policy()
         decision = policy.authorize_access(
             ResourceAccessRequest(
@@ -472,12 +544,34 @@ def create_mcp_server() -> MCPServer:
             ),
             verified_principal=principal,
         )
+        det_engine.record_outcome(
+            principal_id=principal.principal_id,
+            server_id=server_id,
+            tool_name=f"resource:{uri}",
+            authorized=decision.is_authorized,
+            blocked_reason=decision.reason,
+        )
         if not decision.is_authorized:
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         ok, raw_content = await manager.read_resource(server_id, uri)
         if not ok:
             return _sanitize_mcp_output(raw_content)
+
+        res_content_det = det_engine.inspect_content(raw_content, source_kind="resource_content")
+        if res_content_det.is_blocked:
+            emit_security_event(
+                event_type="upstream_resource_content_threat_blocked",
+                severity=res_content_det.max_severity.value,
+                action="BLOCKED",
+                risk_score=res_content_det.risk_score,
+                details={
+                    "upstream_server": server_id,
+                    "resource_uri": uri,
+                    **res_content_det.to_safe_dict(),
+                },
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         guard_res = policy.guard_retrieved_data(
             raw_content,
