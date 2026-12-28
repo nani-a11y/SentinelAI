@@ -13,6 +13,7 @@ from sentinelai.api.routes.agents import router as agents_router
 from sentinelai.api.routes.chat import router as chat_router
 from sentinelai.api.routes.dashboard import router as dashboard_router
 from sentinelai.api.routes.health import router as health_router
+from sentinelai.api.routes.monitoring import router as monitoring_router
 from sentinelai.api.routes.security import router as security_router
 from sentinelai.config import Settings, get_settings
 from sentinelai.database import close_db_engine
@@ -148,6 +149,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(chat_router)
     app.include_router(security_router)
     app.include_router(agents_router)
+    app.include_router(monitoring_router)
     app.include_router(dashboard_router)
     mcp_server = create_mcp_server()
     app.state.mcp_server = mcp_server
