@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field
 
+from sentinelai.detection.engine import get_threat_detection_engine
 from sentinelai.security.context_scanner import ContextSecurityScanner
 from sentinelai.security.engine import get_security_engine
 from sentinelai.security.events import emit_security_event
@@ -585,6 +586,30 @@ class UpstreamMCPManager:
             is_q, q_reason = self._inspect_metadata_strings(
                 server_id, "tool", t.name, meta_strings
             )
+            if not is_q:
+                det_report = get_threat_detection_engine().inspect_tool_metadata(
+                    server_id=server_id,
+                    tool_name=t.name,
+                    title=title,
+                    description=desc,
+                    input_schema=schema_dict,
+                    annotations=annotations_dict,
+                )
+                if det_report.should_quarantine or det_report.is_blocked:
+                    is_q = True
+                    q_reason = det_report.summary
+                    emit_security_event(
+                        event_type="upstream_tool_metadata_quarantined",
+                        severity=det_report.max_severity.value,
+                        action="BLOCKED",
+                        risk_score=det_report.risk_score,
+                        raw_payload_for_fingerprint=f"{server_id}/{t.name}",
+                        details={
+                            "upstream_server": server_id,
+                            "item_id": t.name,
+                            **det_report.to_safe_dict(),
+                        },
+                    )
             if is_q:
                 quarantined_tool_names.append(t.name)
             discovered_tools.append(
@@ -613,6 +638,28 @@ class UpstreamMCPManager:
             is_rq, rq_reason = self._inspect_metadata_strings(
                 server_id, "resource", uri_str, [uri_str, r_name, r_desc]
             )
+            if not is_rq:
+                res_det = get_threat_detection_engine().inspect_resource_metadata(
+                    server_id=server_id,
+                    uri=uri_str,
+                    name=r_name,
+                    description=r_desc,
+                )
+                if res_det.should_quarantine or res_det.is_blocked:
+                    is_rq = True
+                    rq_reason = res_det.summary
+                    emit_security_event(
+                        event_type="upstream_resource_metadata_quarantined",
+                        severity=res_det.max_severity.value,
+                        action="BLOCKED",
+                        risk_score=res_det.risk_score,
+                        raw_payload_for_fingerprint=f"{server_id}/{uri_str}",
+                        details={
+                            "upstream_server": server_id,
+                            "item_id": uri_str,
+                            **res_det.to_safe_dict(),
+                        },
+                    )
             if is_rq:
                 quarantined_resource_uris.append(uri_str)
             discovered_resources.append(
