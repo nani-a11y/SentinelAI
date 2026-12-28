@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
+from sentinelai.api.routes.agents import router as agents_router
 from sentinelai.api.routes.chat import router as chat_router
 from sentinelai.api.routes.dashboard import router as dashboard_router
 from sentinelai.api.routes.health import router as health_router
@@ -146,6 +147,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(health_router)
     app.include_router(chat_router)
     app.include_router(security_router)
+    app.include_router(agents_router)
     app.include_router(dashboard_router)
     mcp_server = create_mcp_server()
     app.state.mcp_server = mcp_server

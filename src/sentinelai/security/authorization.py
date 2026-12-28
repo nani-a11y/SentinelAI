@@ -17,6 +17,7 @@ from sentinelai.security.secrets import SecretMatch, SecretScanner
 UNAUTHORIZED_CREDENTIAL_MESSAGE = "You are not authorized to access this information."
 
 _RESOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _ACTION_RE = re.compile(r"^(read|write|rotate|list)$")
 
 
@@ -415,24 +416,131 @@ class AuthService:
         agent_id: str,
         scoped_permissions: list[str],
         ttl_seconds: int = 3600,
+        *,
+        name: str = "",
+        description: str = "",
+        framework: str = "generic_mcp",
     ) -> str:
         """Register an external agent with cryptographic credentials and resource-specific scopes."""
         clean_id = agent_id.strip()
-        if not clean_id:
-            raise ValueError("agent_id must not be empty.")
+        if not clean_id or not _AGENT_ID_RE.match(clean_id):
+            raise ValueError("Invalid agent_id format.")
         valid_perms = [p for p in scoped_permissions if is_specific_permission(p)]
         raw_secret = secrets.token_urlsafe(32)
         digest = hmac.new(
             self._signing_key, raw_secret.encode("utf-8"), hashlib.sha256
         ).hexdigest()
-        expires_at = time.time() + max(1, ttl_seconds)
+        now = time.time()
+        expires_at = now + max(1, ttl_seconds)
         with self._lock:
             self._external_agents[clean_id] = {
+                "agent_id": clean_id,
+                "name": name.strip()[:128] if name else clean_id,
+                "description": description.strip()[:512] if description else "",
+                "framework": framework.strip()[:64] if framework else "generic_mcp",
+                "status": "active",
                 "secret_digest": digest,
                 "scoped_permissions": valid_perms,
+                "created_at": now,
+                "rotated_at": None,
                 "expires_at": expires_at,
             }
+        emit_security_event(
+            event_type="external_agent_registered",
+            severity="INFO",
+            action="ALLOWED",
+            risk_score=0.0,
+            details={"agent_id": clean_id, "framework": framework, "scope_count": len(valid_perms)},
+        )
         return f"agent:{clean_id}.{raw_secret}"
+
+    def revoke_external_agent(self, agent_id: str) -> bool:
+        """Revoke an external agent's credentials immediately."""
+        clean_id = agent_id.strip()
+        with self._lock:
+            rec = self._external_agents.get(clean_id)
+            if not rec:
+                return False
+            rec["status"] = "revoked"
+            rec["secret_digest"] = ""
+        emit_security_event(
+            event_type="external_agent_revoked",
+            severity="MEDIUM",
+            action="BLOCKED",
+            risk_score=0.30,
+            details={"agent_id": clean_id},
+        )
+        return True
+
+    def rotate_external_agent_token(
+        self, agent_id: str, ttl_seconds: int = 3600
+    ) -> str | None:
+        """Rotate an active external agent's bearer token, invalidating the prior secret."""
+        clean_id = agent_id.strip()
+        raw_secret = secrets.token_urlsafe(32)
+        digest = hmac.new(
+            self._signing_key, raw_secret.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        now = time.time()
+        with self._lock:
+            rec = self._external_agents.get(clean_id)
+            if not rec or rec.get("status") != "active":
+                return None
+            rec["secret_digest"] = digest
+            rec["rotated_at"] = now
+            rec["expires_at"] = now + max(1, ttl_seconds)
+        emit_security_event(
+            event_type="external_agent_token_rotated",
+            severity="INFO",
+            action="ALLOWED",
+            risk_score=0.0,
+            details={"agent_id": clean_id},
+        )
+        return f"agent:{clean_id}.{raw_secret}"
+
+    def get_external_agent_metadata(self, agent_id: str) -> dict[str, Any] | None:
+        """Return sanitized registration metadata for an external agent (never secrets/digests)."""
+        clean_id = agent_id.strip()
+        now = time.time()
+        with self._lock:
+            rec = self._external_agents.get(clean_id)
+            if not rec:
+                return None
+            status_val = rec.get("status", "active")
+            if status_val == "active" and now > rec["expires_at"]:
+                status_val = "expired"
+            return {
+                "agent_id": rec.get("agent_id", clean_id),
+                "name": rec.get("name", clean_id),
+                "description": rec.get("description", ""),
+                "framework": rec.get("framework", "generic_mcp"),
+                "status": status_val,
+                "scoped_permissions": list(rec.get("scoped_permissions", [])),
+                "created_at": datetime.datetime.fromtimestamp(
+                    rec.get("created_at", now), tz=datetime.timezone.utc
+                ).isoformat(),
+                "expires_at": datetime.datetime.fromtimestamp(
+                    rec["expires_at"], tz=datetime.timezone.utc
+                ).isoformat(),
+                "rotated_at": (
+                    datetime.datetime.fromtimestamp(
+                        rec["rotated_at"], tz=datetime.timezone.utc
+                    ).isoformat()
+                    if rec.get("rotated_at")
+                    else None
+                ),
+            }
+
+    def list_external_agents(self) -> list[dict[str, Any]]:
+        """Return sanitized metadata for all registered external agents."""
+        with self._lock:
+            agent_ids = list(self._external_agents.keys())
+        items: list[dict[str, Any]] = []
+        for aid in agent_ids:
+            meta = self.get_external_agent_metadata(aid)
+            if meta is not None:
+                items.append(meta)
+        return items
 
     def authenticate_bearer_token(self, bearer_token: str | None) -> VerifiedPrincipal:
         """Authenticate an owner session token or registered external agent token."""
@@ -452,6 +560,8 @@ class AuthService:
             with self._lock:
                 record = self._external_agents.get(agent_id)
             if not record:
+                return VerifiedPrincipal()
+            if record.get("status", "active") != "active" or not record.get("secret_digest"):
                 return VerifiedPrincipal()
             if time.time() > record["expires_at"]:
                 return VerifiedPrincipal()
