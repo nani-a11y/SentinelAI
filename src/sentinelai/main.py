@@ -15,6 +15,7 @@ from sentinelai.config import get_settings
 from sentinelai.database import close_db_engine
 from sentinelai.exceptions import register_exception_handlers
 from sentinelai.logging import setup_logging
+from sentinelai.mcp import create_mcp_http_app, create_mcp_server
 from sentinelai.security.events import get_event_store
 
 logger = logging.getLogger("sentinelai.app")
@@ -32,7 +33,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings.environment,
         extra={"app": settings.app_name, "version": settings.app_version, "env": settings.environment},
     )
-    yield
+    mcp_server = getattr(app.state, "mcp_server", None)
+    if mcp_server is not None:
+        async with mcp_server.session_manager.run():
+            yield
+    else:
+        yield
     logger.info("Shutting down %s", settings.app_name)
     await close_db_engine()
 
@@ -91,6 +97,9 @@ def create_app() -> FastAPI:
     app.include_router(chat_router)
     app.include_router(security_router)
     app.include_router(dashboard_router)
+    mcp_server = create_mcp_server()
+    app.state.mcp_server = mcp_server
+    app.mount("/mcp", create_mcp_http_app(mcp_server))
 
     @app.get("/", tags=["Root"])
     async def root() -> dict[str, str]:
