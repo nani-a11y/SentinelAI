@@ -10,11 +10,13 @@ WORKDIR /app
 RUN groupadd --gid 10001 sentinelai && \
     useradd --uid 10001 --gid sentinelai --shell /bin/false --create-home sentinelai
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE alembic.ini ./
+COPY alembic ./alembic
 COPY src ./src
 
 RUN pip install --upgrade pip && \
     pip install . && \
+    mkdir -p /app/data && \
     chown -R sentinelai:sentinelai /app
 
 USER sentinelai

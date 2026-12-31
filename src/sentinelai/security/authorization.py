@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from collections.abc import Callable
 import datetime
 from enum import Enum
 import hashlib
@@ -223,18 +224,83 @@ class AuthService:
 
     def __init__(self, rate_limiter: AuthRateLimiter | None = None) -> None:
         self._lock = threading.Lock()
-        self._signing_key = secrets.token_bytes(32)
+        from sentinelai.config import get_settings
+
+        configured_key = get_settings().auth_signing_key
+        if configured_key and configured_key.strip():
+            self._signing_key = hashlib.sha256(configured_key.strip().encode("utf-8")).digest()
+        else:
+            self._signing_key = secrets.token_bytes(32)
         self._owner_password_hash: str | None = None
         self._owner_allowed_permissions: set[str] = set()
         self.rate_limiter = rate_limiter or AuthRateLimiter()
         # session_token -> dict
         self._sessions: dict[str, dict[str, Any]] = {}
+        # session_id -> revoked_at
+        self._revoked_sessions: dict[str, float] = {}
         # sudo_token -> dict
         self._sudo_tokens: dict[str, dict[str, Any]] = {}
         # confirm_token -> dict (per-invocation external-agent human approval)
         self._confirm_tokens: dict[str, dict[str, Any]] = {}
         # agent_id -> dict (token_digest, permissions, expires_at)
         self._external_agents: dict[str, dict[str, Any]] = {}
+        self._on_session_created: Callable[[dict[str, Any]], None] | None = None
+        self._on_session_revoked: Callable[[str, float], None] | None = None
+        self._on_agent_upserted: Callable[[dict[str, Any]], None] | None = None
+
+    def set_persistence_hooks(
+        self,
+        *,
+        on_session_created: Callable[[dict[str, Any]], None] | None = None,
+        on_session_revoked: Callable[[str, float], None] | None = None,
+        on_agent_upserted: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        with self._lock:
+            self._on_session_created = on_session_created
+            self._on_session_revoked = on_session_revoked
+            self._on_agent_upserted = on_agent_upserted
+
+    def hydrate_persistence(
+        self,
+        *,
+        agents: list[dict[str, Any]] | None = None,
+        sessions: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Hydrate external agents and owner sessions/revocations from durable storage."""
+        now = time.time()
+        with self._lock:
+            if agents is not None:
+                for ag in agents:
+                    aid = str(ag["agent_id"])
+                    self._external_agents[aid] = dict(ag)
+            if sessions is not None:
+                # Prune already-expired revoked sessions from memory
+                self._revoked_sessions = {
+                    sid: exp for sid, exp in self._revoked_sessions.items() if exp > now
+                }
+                for sess in sessions:
+                    sid = str(sess["session_id"])
+                    exp = float(sess.get("expires_at", 0.0))
+                    if exp <= now:
+                        continue
+                    revoked_at = sess.get("revoked_at")
+                    if revoked_at is not None:
+                        self._sessions.pop(sid, None)
+                        self._revoked_sessions[sid] = exp
+                    else:
+                        ptype_raw = sess.get("principal_type", PrincipalType.OWNER.value)
+                        try:
+                            ptype = PrincipalType(ptype_raw)
+                        except ValueError:
+                            ptype = PrincipalType.OWNER
+                        self._sessions[sid] = {
+                            "principal_type": ptype,
+                            "principal_id": str(sess.get("principal_id", "owner")),
+                            "session_id": sid,
+                            "scoped_permissions": list(sess.get("scoped_permissions", [])),
+                            "expires_at": exp,
+                            "created_at": float(sess.get("created_at", now)),
+                        }
 
     def _sign_token_id(self, token_id: str) -> str:
         sig = hmac.new(
@@ -319,14 +385,19 @@ class AuthService:
         expires_at = now + max(1, ttl_seconds)
         signed = self._sign_token_id(session_id)
 
+        sess_rec = {
+            "principal_type": PrincipalType.OWNER,
+            "principal_id": "owner",
+            "session_id": session_id,
+            "scoped_permissions": valid_perms,
+            "expires_at": expires_at,
+            "created_at": now,
+        }
         with self._lock:
-            self._sessions[session_id] = {
-                "principal_type": PrincipalType.OWNER,
-                "principal_id": "owner",
-                "session_id": session_id,
-                "scoped_permissions": valid_perms,
-                "expires_at": expires_at,
-            }
+            self._sessions[session_id] = sess_rec
+            hook = self._on_session_created
+        if hook is not None:
+            hook(dict(sess_rec))
 
         return {
             "access_token": signed,
@@ -336,6 +407,43 @@ class AuthService:
             ).isoformat(),
             "scoped_permissions": valid_perms,
         }
+
+    def logout_owner(self, bearer_token: str | None) -> str | None:
+        """Revoke an authenticated owner session and any bound sudo tokens server-side."""
+        principal = self.authenticate_bearer_token(bearer_token)
+        if (
+            not principal.is_authenticated
+            or principal.principal_type != PrincipalType.OWNER
+            or not principal.session_id
+        ):
+            return None
+        session_id = principal.session_id
+        now = time.time()
+        with self._lock:
+            sess = self._sessions.pop(session_id, None)
+            exp = float(sess.get("expires_at", now + 1800)) if sess else now + 1800
+            self._revoked_sessions = {
+                sid: expiry for sid, expiry in self._revoked_sessions.items() if expiry > now
+            }
+            self._revoked_sessions[session_id] = exp
+            stale_sudo = [
+                tid
+                for tid, rec in self._sudo_tokens.items()
+                if rec.get("session_id") == session_id
+            ]
+            for tid in stale_sudo:
+                self._sudo_tokens.pop(tid, None)
+            hook = self._on_session_revoked
+        if hook is not None:
+            hook(session_id, now)
+        emit_security_event(
+            event_type="owner_logout",
+            severity="INFO",
+            action="ALLOWED",
+            risk_score=0.0,
+            details={"principal_type": "owner", "session_id": session_id[:12]},
+        )
+        return session_id
 
     def issue_sudo_token(
         self,
@@ -445,6 +553,10 @@ class AuthService:
                 "rotated_at": None,
                 "expires_at": expires_at,
             }
+            agent_copy = dict(self._external_agents[clean_id])
+            hook = self._on_agent_upserted
+        if hook is not None:
+            hook(agent_copy)
         emit_security_event(
             event_type="external_agent_registered",
             severity="INFO",
@@ -463,6 +575,10 @@ class AuthService:
                 return False
             rec["status"] = "revoked"
             rec["secret_digest"] = ""
+            agent_copy = dict(rec)
+            hook = self._on_agent_upserted
+        if hook is not None:
+            hook(agent_copy)
         emit_security_event(
             event_type="external_agent_revoked",
             severity="MEDIUM",
@@ -489,6 +605,10 @@ class AuthService:
             rec["secret_digest"] = digest
             rec["rotated_at"] = now
             rec["expires_at"] = now + max(1, ttl_seconds)
+            agent_copy = dict(rec)
+            hook = self._on_agent_upserted
+        if hook is not None:
+            hook(agent_copy)
         emit_security_event(
             event_type="external_agent_token_rotated",
             severity="INFO",
@@ -588,6 +708,8 @@ class AuthService:
         if not session_id:
             return VerifiedPrincipal()
         with self._lock:
+            if session_id in self._revoked_sessions:
+                return VerifiedPrincipal()
             sess = self._sessions.get(session_id)
             if not sess:
                 return VerifiedPrincipal()

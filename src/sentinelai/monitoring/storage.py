@@ -246,6 +246,20 @@ class DurableAuditLog:
         page = filtered[bounded_offset : bounded_offset + bounded_limit]
         return total, page
 
+    def hydrate_events(self, events: list[AuditEvent]) -> None:
+        """Load previously persisted audit events in sequence order."""
+        with self._lock:
+            self._events.clear()
+            self._by_id.clear()
+            self._seen_ids.clear()
+            self._seen_id_set.clear()
+            self._last_seq = 0
+            self._last_hash = "GENESIS"
+            for ev in sorted(events, key=lambda e: e.sequence_number):
+                self._index_event(ev)
+                self._last_seq = ev.sequence_number
+                self._last_hash = ev.record_hash
+
     def clear(self) -> None:
         with self._lock:
             self._events.clear()

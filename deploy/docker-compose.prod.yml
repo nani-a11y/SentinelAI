@@ -1,9 +1,33 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinelai-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelai}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production before starting}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - sentinelai_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-sentinelai} -d $${POSTGRES_DB:-sentinelai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   sentinelai:
     build:
       context: ..
       dockerfile: Dockerfile
     container_name: sentinelai-gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - path: ../.env.production
         required: false
@@ -11,16 +35,20 @@ services:
       ENVIRONMENT: production
       DEBUG: "false"
       TRUST_PROXY_HEADERS: "true"
-      FORWARDED_ALLOW_IPS: "*"
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    volumes:
+      - sentinelai_data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     expose:
       - "8000"
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     networks:
       - sentinelai_net
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -42,10 +70,14 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     networks:
       - sentinelai_net
 
 volumes:
+  pg_data:
+  sentinelai_data:
   caddy_data:
   caddy_config:
 

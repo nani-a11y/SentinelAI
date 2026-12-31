@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     forwarded_allow_ips: str = "127.0.0.1"
     disable_docs_in_production: bool = False
 
+    # Authentication Signing Key (set a persistent 32+ char secret in production)
+    auth_signing_key: str | None = None
+
     # PostgreSQL configuration (lightweight asyncpg connector)
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/sentinelai"
     db_pool_size: int = 5
@@ -155,6 +158,22 @@ class Settings(BaseSettings):
             warnings.append("CORS_ORIGINS is wildcard '*'; configure explicit origins or PUBLIC_DOMAIN.")
         if self.default_llm_provider.lower() == "gemini" and not self.gemini_api_key:
             warnings.append("DEFAULT_LLM_PROVIDER=gemini requires GEMINI_API_KEY in environment.")
+        return warnings
+
+    def validate_persistence_security(self) -> list[str]:
+        """Return production security warnings for database, proxy, and signing key settings."""
+        warnings: list[str] = []
+        if not self.is_production:
+            return warnings
+
+        if "postgres:postgres@" in self.database_url or "CHANGE_ME" in self.database_url:
+            warnings.append("DATABASE_URL contains default/placeholder credentials; configure production secrets.")
+        if self.forwarded_allow_ips.strip() == "*":
+            warnings.append("FORWARDED_ALLOW_IPS is wildcard '*'; restrict to trusted proxy IPs.")
+        if not self.auth_signing_key or not self.auth_signing_key.strip():
+            warnings.append("AUTH_SIGNING_KEY is unset; persisted agent tokens will not survive restarts.")
+        elif len(self.auth_signing_key.strip()) < 32:
+            warnings.append("AUTH_SIGNING_KEY is shorter than 32 characters; use a 32+ char secret in production.")
         return warnings
 
     def redacted_summary(self) -> dict[str, Any]:

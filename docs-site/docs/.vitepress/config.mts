@@ -49,6 +49,7 @@ export default defineConfig({
           { text: "Agent Integration (MCP)", link: "/agent-integration" },
           { text: "Security Monitoring & Audit", link: "/monitoring-audit" },
           { text: "Web Security Dashboard", link: "/web-dashboard" },
+          { text: "Backup & Recovery", link: "/backup-recovery" },
         ],
       },
       {
