@@ -1,4 +1,7 @@
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime
 import hashlib
 import json
@@ -9,6 +12,17 @@ import uuid
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("sentinelai.security.events")
+_suppress_incident_store: ContextVar[bool] = ContextVar("_suppress_incident_store", default=False)
+
+
+@contextmanager
+def suppress_incident_store() -> Iterator[None]:
+    """Suppress SecurityEventStore writes during stateless diagnostic scans."""
+    token = _suppress_incident_store.set(True)
+    try:
+        yield
+    finally:
+        _suppress_incident_store.reset(token)
 
 
 def map_event_to_category(event_type: str, details: dict[str, Any] | None = None) -> str:
@@ -85,15 +99,10 @@ class SecurityEventStore:
             return self._event_seq
 
     def record_request(self, method: str, path: str, status_code: int) -> None:
-        """Record an incoming proxy or security scan HTTP request."""
-        is_tracked = path.startswith("/v1/chat") or path.startswith("/v1/tools") or path in {
-            "/v1/security/test-prompt",
-            "/v1/security/scan-context",
-            "/v1/security/scan-pii",
-            "/v1/security/scan-secrets",
-            "/v1/security/scan-health",
-            "/v1/security/scan-output",
-        }
+        """Record an incoming proxy or test-prompt HTTP request."""
+        is_tracked = path.startswith("/v1/chat") or path.startswith("/v1/tools") or (
+            path == "/v1/security/test-prompt"
+        )
         if not is_tracked:
             return
         with self._lock:
@@ -133,6 +142,7 @@ class SecurityEventStore:
         category: str | None = None,
         severity: str | None = None,
         action: str | None = None,
+        offset: int = 0,
     ) -> list[SecurityEvent]:
         """Return filtered security events, newest first."""
         with self._lock:
@@ -146,7 +156,9 @@ class SecurityEventStore:
         if action and action.lower() != "all":
             filtered = [e for e in filtered if e.action.upper() == action.upper()]
 
-        return list(reversed(filtered))[:limit]
+        safe_offset = max(0, offset)
+        safe_limit = max(1, limit)
+        return list(reversed(filtered))[safe_offset : safe_offset + safe_limit]
 
     def get_metrics(self) -> dict[str, Any]:
         """Calculate aggregate security and incident metrics."""
@@ -206,13 +218,15 @@ class SecurityEventStore:
         max_risk = max(risk_scores, default=0.0)
         high_risk_count = sum(1 for r in risk_scores if r >= 0.7)
 
+        incident_count = sum(1 for e in events_copy if e.action.upper() != "ALLOWED")
+
         return {
             "total_requests": total_reqs,
             "blocked_requests": blocked_reqs,
             "allowed_requests": allowed_reqs,
             "flagged_requests": flagged_reqs,
             "redacted_requests": redacted_reqs,
-            "total_incidents": len(events_copy),
+            "total_incidents": incident_count,
             "risk_summary": {
                 "avg_risk": avg_risk,
                 "max_risk": round(max_risk, 3),
@@ -311,16 +325,17 @@ def emit_security_event(
         details=clean_details,
     )
 
-    # Record into event store
-    _global_event_store.add_event(event)
+    if not _suppress_incident_store.get():
+        # Record into event store
+        _global_event_store.add_event(event)
 
-    # Bridge into Phase 6 SecurityMonitoringService safely (never break gateway on monitoring error)
-    try:
-        from sentinelai.monitoring.service import get_monitoring_service
+        # Bridge into Phase 6 SecurityMonitoringService safely (never break gateway on monitoring error)
+        try:
+            from sentinelai.monitoring.service import get_monitoring_service
 
-        get_monitoring_service().ingest_security_event(event)
-    except Exception as exc:
-        logger.debug("Phase 6 monitoring ingest skipped safely: %s", type(exc).__name__)
+            get_monitoring_service().ingest_security_event(event)
+        except Exception as exc:
+            logger.debug("Phase 6 monitoring ingest skipped safely: %s", type(exc).__name__)
 
     log_level = logging.WARNING if action.upper() == "BLOCKED" else logging.INFO
     logger.log(

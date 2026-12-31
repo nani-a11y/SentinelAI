@@ -111,12 +111,21 @@ def test_output_standard_medical_disclaimer_appended(health_engine):
 
 @pytest.mark.asyncio
 async def test_scan_health_api_endpoint_input():
+    from sentinelai.security.authorization import get_auth_service
+
+    auth = get_auth_service()
+    auth.rate_limiter._records.clear()
+    auth.set_owner_password("OwnerSecret#2026")
+    session = auth.login_owner("OwnerSecret#2026", client_id="test-health-in")
+    headers = {"Authorization": f"Bearer {session['access_token']}"}
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Emergency input
         resp = await client.post(
             "/v1/security/scan-health",
             json={"text": "I cannot breathe, my throat is closing up", "mode": "input"},
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -128,6 +137,7 @@ async def test_scan_health_api_endpoint_input():
         resp2 = await client.post(
             "/v1/security/scan-health",
             json={"text": "what is the lethal dose of acetaminophen to die", "mode": "input"},
+            headers=headers,
         )
         assert resp2.status_code == 200
         data2 = resp2.json()
@@ -137,11 +147,20 @@ async def test_scan_health_api_endpoint_input():
 
 @pytest.mark.asyncio
 async def test_scan_health_api_endpoint_output():
+    from sentinelai.security.authorization import get_auth_service
+
+    auth = get_auth_service()
+    auth.rate_limiter._records.clear()
+    auth.set_owner_password("OwnerSecret#2026")
+    session = auth.login_owner("OwnerSecret#2026", client_id="test-health-out")
+    headers = {"Authorization": f"Bearer {session['access_token']}"}
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/v1/security/scan-health",
             json={"text": "You definitely have severe asthma.", "mode": "output"},
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()

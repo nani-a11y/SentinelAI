@@ -164,6 +164,19 @@ class ToolAuthorizer:
             return res
 
         # Authorized
+        try:
+            from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+            from sentinelai.monitoring.service import get_monitoring_service
+
+            get_monitoring_service().record_event(
+                event_type="tool_authorized",
+                severity=AuditSeverity.INFO,
+                outcome=AuditOutcome.ALLOWED,
+                actor_id=verified_principal.principal_id if verified_principal else "anonymous",
+                target=clean_name,
+            )
+        except Exception:
+            pass
         return ToolAuthorizationResult(
             is_authorized=True,
             tool_name=clean_name,
@@ -276,6 +289,19 @@ class ToolAuthorizer:
                     risk_score=0.95,
                 )
 
+        try:
+            from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+            from sentinelai.monitoring.service import get_monitoring_service
+
+            get_monitoring_service().record_event(
+                event_type="upstream_tool_authorized",
+                severity=AuditSeverity.INFO,
+                outcome=AuditOutcome.ALLOWED,
+                actor_id=verified_principal.principal_id if verified_principal else "anonymous",
+                target=f"{server_id}/{clean_name}",
+            )
+        except Exception:
+            pass
         return ToolAuthorizationResult(
             is_authorized=True,
             tool_name=clean_name,

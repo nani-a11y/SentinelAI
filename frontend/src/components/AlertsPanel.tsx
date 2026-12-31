@@ -24,6 +24,7 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
   const [alerts, setAlerts] = useState<SecurityAlert[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [resolutionNote, setResolutionNote] = useState("");
@@ -48,7 +49,9 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
         }
         setError(err instanceof Error ? err.message : "Failed to load security alerts.");
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
       }
     },
     [token, statusFilter, severityFilter, onUnauthorized]
@@ -64,6 +67,7 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
     if (!pendingAction) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape" && !mutating) {
+        setModalError(null);
         setPendingAction(null);
       }
     }
@@ -74,7 +78,7 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
   async function confirmAction() {
     if (!pendingAction || mutating) return;
     setMutating(true);
-    setError(null);
+    setModalError(null);
     setFeedback(null);
     try {
       if (pendingAction.kind === "acknowledge") {
@@ -96,7 +100,7 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : "Failed to update alert.");
+      setModalError(err instanceof Error ? err.message : "Failed to update alert.");
     } finally {
       setMutating(false);
     }
@@ -197,7 +201,10 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
                     type="button"
                     className="btn"
                     disabled={al.status !== "OPEN" || mutating}
-                    onClick={() => setPendingAction({ kind: "acknowledge", alert: al })}
+                    onClick={() => {
+                      setModalError(null);
+                      setPendingAction({ kind: "acknowledge", alert: al });
+                    }}
                   >
                     Acknowledge
                   </button>
@@ -206,6 +213,7 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
                     className="btn btn-primary"
                     disabled={al.status === "RESOLVED" || mutating}
                     onClick={() => {
+                      setModalError(null);
                       setResolutionNote("");
                       setPendingAction({ kind: "resolve", alert: al });
                     }}
@@ -259,6 +267,12 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
               {pendingAction.kind === "acknowledge" ? "ACKNOWLEDGED" : "RESOLVED"}.
             </p>
 
+            {modalError && (
+              <div className="banner banner-error" role="alert" style={{ marginBottom: 14 }}>
+                {modalError}
+              </div>
+            )}
+
             {pendingAction.kind === "resolve" && (
               <div className="field" style={{ marginBottom: 14 }}>
                 <label htmlFor="resolution-note">Resolution Note (max 256 chars)</label>
@@ -279,7 +293,10 @@ export function AlertsPanel({ token, onUnauthorized }: AlertsPanelProps) {
                 type="button"
                 className="btn"
                 disabled={mutating}
-                onClick={() => setPendingAction(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setPendingAction(null);
+                }}
               >
                 Cancel
               </button>

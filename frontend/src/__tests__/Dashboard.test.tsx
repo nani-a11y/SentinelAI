@@ -66,9 +66,18 @@ describe("SentinelAI Web Security Dashboard", () => {
           headers: new Headers(),
           json: async () => ({
             access_token: "signed-owner-session-token",
-            token_type: "bearer",
-            expires_in_seconds: 1800,
+            session_id: "sess-dashboard-1",
+            expires_at: "2026-12-30T14:30:00+00:00",
+            scoped_permissions: ["monitoring:read"],
           }),
+        };
+      }
+      if (url.endsWith("/v1/auth/owner/logout")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ status: "logged_out", session_id: "sess-dashboard-1" }),
         };
       }
       if (url.endsWith("/v1/monitoring/summary")) {
@@ -258,5 +267,72 @@ describe("SentinelAI Web Security Dashboard", () => {
     expect(
       screen.getByText(/does not guarantee cryptographic immutability/i)
     ).toBeInTheDocument();
+  });
+
+  it("displays modal errors inside alertdialog and calls server logout on sign out", async () => {
+    const fetchMock = installFetchMock();
+    await signIn();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Alert Management" }));
+    await waitFor(() => {
+      expect(screen.getByText("MON-THREAT-001")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
+    const ackDialog = screen.getByRole("alertdialog");
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      headers: new Headers(),
+      json: async () => ({
+        error: { code: "INTERNAL_ERROR", message: "Alert store unavailable", details: null },
+      }),
+    } as Response);
+    fireEvent.click(within(ackDialog).getByRole("button", { name: "Confirm Acknowledge" }));
+
+    await waitFor(() => {
+      expect(within(ackDialog).getByRole("alert")).toHaveTextContent("Alert store unavailable");
+    });
+
+    fireEvent.click(within(ackDialog).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign Out" }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/v1/auth/owner/logout",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+  });
+
+  it("submits AuditExplorer filters once without duplicate requests", async () => {
+    const fetchMock = installFetchMock();
+    await signIn();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Audit Explorer" }));
+    await waitFor(() => {
+      expect(screen.getByText("Audit Event Explorer")).toBeInTheDocument();
+    });
+
+    const beforeCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).includes("/v1/monitoring/events")
+    ).length;
+
+    fireEvent.change(screen.getByLabelText("Actor / Agent"), {
+      target: { value: "agent-bad" },
+    });
+    // Typing alone must not fire a request
+    const afterTypingCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).includes("/v1/monitoring/events")
+    ).length;
+    expect(afterTypingCalls).toBe(beforeCalls);
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => {
+      const afterApplyCalls = fetchMock.mock.calls.filter(([u]) =>
+        String(u).includes("/v1/monitoring/events")
+      ).length;
+      expect(afterApplyCalls).toBe(beforeCalls + 1);
+    });
   });
 });

@@ -220,6 +220,19 @@ async def create_chat_completion(
 
     # 6. Forward to target provider (streaming or non-streaming)
     if request.stream:
+        try:
+            from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+            from sentinelai.monitoring.service import get_monitoring_service
+
+            get_monitoring_service().record_event(
+                event_type="chat_completion_allowed",
+                severity=AuditSeverity.INFO,
+                outcome=AuditOutcome.ALLOWED,
+                target=request.model,
+                metadata={"stream": True},
+            )
+        except Exception:
+            pass
         return StreamingResponse(
             sse_event_stream(
                 router_instance,
@@ -246,5 +259,19 @@ async def create_chat_completion(
         if emergency_guidance and emergency_guidance not in sanitized_health_text:
             sanitized_health_text = f"{emergency_guidance}\n\n{sanitized_health_text}"
         response.choices[0].message.content = sanitized_health_text
+
+    try:
+        from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+        from sentinelai.monitoring.service import get_monitoring_service
+
+        get_monitoring_service().record_event(
+            event_type="chat_completion_allowed",
+            severity=AuditSeverity.INFO,
+            outcome=AuditOutcome.ALLOWED,
+            target=request.model,
+            metadata={"stream": False},
+        )
+    except Exception:
+        pass
 
     return response

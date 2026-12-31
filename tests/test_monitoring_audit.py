@@ -1,6 +1,7 @@
 import concurrent.futures
 import json
 from pathlib import Path
+import pytest
 
 from sentinelai.monitoring import (
     AlertStatus,
@@ -172,3 +173,150 @@ def test_alert_thresholds_deduplication_lifecycle_and_cooldown():
         actor_id="bad-actor",
     )
     assert len(svc.list_alerts(status=AlertStatus.OPEN)) == 0
+
+
+def test_allow_and_deny_decisions_emit_valid_audit_chain():
+    from sentinelai.monitoring.service import get_monitoring_service
+    from sentinelai.policy import get_policy_engine
+    from sentinelai.policy.models import PolicyEvaluationRequest, PolicyOperation
+    from sentinelai.security.authorization import PrincipalType, VerifiedPrincipal
+    from sentinelai.security.tools import get_tool_authorizer
+
+    svc = get_monitoring_service()
+    svc.clear()
+
+    # 1. Clean ALLOWED tool authorization
+    authz = get_tool_authorizer().authorize(
+        tool_name="calculator",
+        arguments={"expr": "2 + 2"},
+        verified_principal=VerifiedPrincipal(
+            principal_type=PrincipalType.OWNER,
+            principal_id="owner",
+            is_authenticated=True,
+        ),
+    )
+    assert authz.is_authorized is True
+
+    # 2. PolicyEngine ALLOW and DENY decisions
+    engine = get_policy_engine()
+    allow_dec = engine.evaluate(
+        PolicyEvaluationRequest(
+            operation=PolicyOperation.TOOL_EXECUTION,
+            action="execute",
+            tool_name="calculator",
+            principal=VerifiedPrincipal(
+                principal_type=PrincipalType.OWNER,
+                principal_id="owner",
+                session_id="sess-audit-test",
+                is_authenticated=True,
+                scoped_permissions=["tools:execute:calculator", "tools:call:calculator"],
+            ),
+        )
+    )
+    assert allow_dec.is_allowed is True
+
+    deny_dec = engine.evaluate(
+        PolicyEvaluationRequest(
+            operation=PolicyOperation.CREDENTIAL_ACCESS,
+            action="read",
+            resource_name="OPENAI_API_KEY",
+            principal=VerifiedPrincipal(),
+        )
+    )
+    assert deny_dec.is_allowed is False
+
+    total, events = svc.query_events(limit=20, offset=0)
+    assert total >= 3
+    event_types = {e.event_type for e in events}
+    assert "tool_authorized" in event_types
+    assert "policy_allow" in event_types
+    assert "policy_deny" in event_types
+
+    integrity = svc.verify_integrity()
+    assert integrity.valid is True
+    assert integrity.checked_records == total
+
+
+def test_benign_allowed_events_do_not_inflate_total_incidents():
+    from sentinelai.security.events import emit_security_event, get_event_store
+
+    store = get_event_store()
+    store.clear()
+    emit_security_event(
+        event_type="benign_allowed_check",
+        severity="LOW",
+        action="ALLOWED",
+        risk_score=0.0,
+    )
+    emit_security_event(
+        event_type="real_threat_blocked",
+        severity="HIGH",
+        action="BLOCKED",
+        risk_score=0.9,
+    )
+    metrics = store.get_metrics()
+    assert metrics["total_incidents"] == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_early_return_denials_and_missing_paths_are_audited():
+    from types import SimpleNamespace
+    from sentinelai.mcp.gateway import create_mcp_server
+    from sentinelai.monitoring.service import get_monitoring_service
+
+    svc = get_monitoring_service()
+    svc.clear()
+
+    mcp = create_mcp_server()
+    anon_ctx = SimpleNamespace(headers=None, request_context=SimpleNamespace(request=None))
+
+    # Access underlying registered tool functions cleanly
+    tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+
+    res_servers = tools["list_upstream_servers"](ctx=anon_ctx)
+    assert "not authorized" in res_servers.lower()
+
+    res_tools = tools["list_upstream_tools"](server_id="unknown-srv", ctx=anon_ctx)
+    assert "not authorized" in res_tools.lower()
+
+    res_call = await tools["call_upstream_tool"](
+        server_id="unknown-srv", tool_name="missing-tool", arguments={}, ctx=anon_ctx
+    )
+    assert "not authorized" in res_call.lower()
+
+    res_read = await tools["read_upstream_resource"](
+        server_id="unknown-srv", uri="sentinelai://missing", ctx=anon_ctx
+    )
+    assert "not authorized" in res_read.lower()
+
+    from sentinelai.security.authorization import get_auth_service
+
+    auth = get_auth_service()
+    agent_token = auth.register_external_agent(
+        "audit-check-agent",
+        scoped_permissions=["credentials:read:OPENAI_API_KEY"],
+    )
+    auth_ctx = SimpleNamespace(
+        headers={"authorization": f"Bearer {agent_token}"},
+        request_context=SimpleNamespace(request=None),
+    )
+    res_auth_call = await tools["call_upstream_tool"](
+        server_id="unknown-srv", tool_name="missing-tool", arguments={}, ctx=auth_ctx
+    )
+    assert "unknown" in res_auth_call.lower()
+
+    res_auth_read = await tools["read_upstream_resource"](
+        server_id="unknown-srv", uri="sentinelai://missing", ctx=auth_ctx
+    )
+    assert "not authorized" in res_auth_read.lower()
+
+    total, events = svc.query_events(limit=20, offset=0)
+    assert total == 7
+    types = [e.event_type for e in events]
+    assert "mcp_upstream_servers_denied" in types
+    assert "mcp_upstream_tools_denied" in types
+    assert "mcp_upstream_tool_denied" in types
+    assert "mcp_upstream_resource_denied" in types
+    assert "mcp_upstream_tool_unknown" in types
+    assert "mcp_upstream_resource_missing" in types
+    assert svc.verify_integrity().valid is True

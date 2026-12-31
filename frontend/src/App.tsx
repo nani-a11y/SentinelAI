@@ -1,4 +1,5 @@
 import { useCallback, useState, type KeyboardEvent } from "react";
+import { monitoringClient } from "./api/monitoringClient";
 import { AlertsPanel } from "./components/AlertsPanel";
 import { AuditExplorerPanel } from "./components/AuditExplorerPanel";
 import { GatewayHero } from "./components/GatewayHero";
@@ -29,10 +30,13 @@ export function App() {
   }, []);
 
   const handleSignOut = useCallback(() => {
+    if (token) {
+      void monitoringClient.logoutOwner(token).catch(() => {});
+    }
     setToken(null);
     setShowSignIn(false);
     setSessionMessage(null);
-  }, []);
+  }, [token]);
 
   function handleTabKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     const idx = TABS.findIndex((t) => t.id === activeTab);

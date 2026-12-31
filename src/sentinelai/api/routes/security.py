@@ -1,6 +1,7 @@
+import asyncio
 import hashlib
-from typing import Any
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from typing import Annotated, Any, Literal
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -9,6 +10,7 @@ from sentinelai.security.authorization import (
     UNAUTHORIZED_CREDENTIAL_MESSAGE,
     AuthService,
     CredentialAccessPolicy,
+    PrincipalType,
     ProtectedResourceStore,
     ResourceAccessRequest,
     VerifiedPrincipal,
@@ -26,6 +28,7 @@ from sentinelai.security.events import (
     SecurityEventStore,
     emit_security_event,
     get_event_store,
+    suppress_incident_store,
 )
 from sentinelai.security.health_safety import (
     HealthSafetyAssessment,
@@ -74,12 +77,14 @@ def get_verified_principal(
 
 
 class ScanContextRequest(BaseModel):
-    documents: list[str] = Field(default_factory=list)
-    content: str | None = None
+    documents: list[Annotated[str, Field(max_length=20000)]] = Field(
+        default_factory=list, max_length=25
+    )
+    content: str | None = Field(default=None, max_length=20000)
 
 
 class ScanPIIRequest(BaseModel):
-    text: str
+    text: str = Field(..., min_length=1, max_length=50000)
     redact: bool = True
 
 
@@ -89,7 +94,7 @@ class ScanPIIResponse(BaseModel):
 
 
 class ScanSecretsRequest(BaseModel):
-    text: str
+    text: str = Field(..., min_length=1, max_length=50000)
     redact: bool = True
 
 
@@ -119,32 +124,41 @@ async def scan_context(
     access_policy: CredentialAccessPolicy = Depends(get_credential_access_policy),
     principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> list[ContextScanResult]:
+    _require_owner(principal)
     docs = req.documents.copy()
     if req.content:
         docs.append(req.content)
-    results = scanner.scan_documents(docs)
-    for idx, doc in enumerate(docs):
-        guard_res = access_policy.guard_retrieved_data(
-            doc,
-            access_request=ResourceAccessRequest(
-                resource_type="credentials",
-                resource_name="retrieved_context",
-                action="read",
-            ),
-            verified_principal=principal,
-        )
-        if guard_res.is_blocked:
-            results[idx].is_safe = False
-            results[idx].risk_score = max(results[idx].risk_score, 0.95)
-            results[idx].sanitized_context = UNAUTHORIZED_CREDENTIAL_MESSAGE
-            results[idx].threats.append(
-                ContextThreat(
-                    threat_type="UNAUTHORIZED_SECRET_EXPOSURE",
-                    severity=0.95,
-                    description=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+
+    def _run_scan() -> list[ContextScanResult]:
+        with suppress_incident_store():
+            results = scanner.scan_documents(docs)
+            for idx, doc in enumerate(docs):
+                guard_res = access_policy.guard_retrieved_data(
+                    doc,
+                    access_request=ResourceAccessRequest(
+                        resource_type="credentials",
+                        resource_name="retrieved_context",
+                        action="read",
+                    ),
+                    verified_principal=principal,
                 )
-            )
-    return results
+                for threat in results[idx].threats:
+                    threat.matched_snippet = "[REDACTED]" if guard_res.is_blocked else ""
+                if guard_res.is_blocked:
+                    results[idx].is_safe = False
+                    results[idx].risk_score = max(results[idx].risk_score, 0.95)
+                    results[idx].sanitized_context = UNAUTHORIZED_CREDENTIAL_MESSAGE
+                    results[idx].threats.append(
+                        ContextThreat(
+                            threat_type="UNAUTHORIZED_SECRET_EXPOSURE",
+                            severity=0.95,
+                            description=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+                            matched_snippet="",
+                        )
+                    )
+            return results
+
+    return await asyncio.to_thread(_run_scan)
 
 
 @router.post(
@@ -156,13 +170,20 @@ async def scan_context(
 async def scan_pii(
     req: ScanPIIRequest,
     scanner: PIIScanner = Depends(get_pii_scanner),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> ScanPIIResponse:
-    if req.redact:
-        redacted, entities = scanner.redact(req.text)
-    else:
-        entities = scanner.detect(req.text)
-        redacted = req.text
-    return ScanPIIResponse(entities=entities, redacted_text=redacted)
+    _require_owner(principal)
+
+    def _run_scan() -> ScanPIIResponse:
+        with suppress_incident_store():
+            if req.redact:
+                redacted, entities = scanner.redact(req.text)
+            else:
+                entities = scanner.detect(req.text)
+                redacted = req.text
+            return ScanPIIResponse(entities=entities, redacted_text=redacted)
+
+    return await asyncio.to_thread(_run_scan)
 
 
 @router.post(
@@ -174,22 +195,29 @@ async def scan_pii(
 async def scan_secrets(
     req: ScanSecretsRequest,
     scanner: SecretScanner = Depends(get_secret_scanner),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> ScanSecretsResponse:
-    if req.redact:
-        redacted, matches = scanner.redact(req.text)
-    else:
-        matches = scanner.scan(req.text)
-        redacted = req.text
-    return ScanSecretsResponse(secrets=matches, redacted_text=redacted)
+    _require_owner(principal)
+
+    def _run_scan() -> ScanSecretsResponse:
+        with suppress_incident_store():
+            if req.redact:
+                redacted, matches = scanner.redact(req.text)
+            else:
+                matches = scanner.scan(req.text)
+                redacted = req.text
+            return ScanSecretsResponse(secrets=matches, redacted_text=redacted)
+
+    return await asyncio.to_thread(_run_scan)
 
 
 class ScanOutputRequest(BaseModel):
-    content: str
+    content: str = Field(..., min_length=1, max_length=50000)
 
 
 class ScanHealthRequest(BaseModel):
-    text: str
-    mode: str = "input"  # "input" or "output"
+    text: str = Field(..., min_length=1, max_length=50000)
+    mode: Literal["input", "output"] = "input"
 
 
 class ScanHealthResponse(BaseModel):
@@ -206,13 +234,20 @@ class ScanHealthResponse(BaseModel):
 async def scan_health(
     req: ScanHealthRequest,
     engine: HealthSafetyEngine = Depends(get_health_safety_engine),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> ScanHealthResponse:
-    if req.mode == "output":
-        sanitized, assessment = engine.evaluate_output(req.text)
-    else:
-        assessment = engine.evaluate_input(req.text)
-        sanitized = req.text
-    return ScanHealthResponse(assessment=assessment, sanitized_text=sanitized)
+    _require_owner(principal)
+
+    def _run_scan() -> ScanHealthResponse:
+        with suppress_incident_store():
+            if req.mode == "output":
+                sanitized, assessment = engine.evaluate_output(req.text)
+            else:
+                assessment = engine.evaluate_input(req.text)
+                sanitized = req.text
+            return ScanHealthResponse(assessment=assessment, sanitized_text=sanitized)
+
+    return await asyncio.to_thread(_run_scan)
 
 
 @router.post(
@@ -224,8 +259,15 @@ async def scan_health(
 async def scan_output(
     req: ScanOutputRequest,
     guard: OutputGuard = Depends(get_output_guard),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> OutputSecurityAssessment:
-    return guard.inspect_and_sanitize(req.content)
+    _require_owner(principal)
+
+    def _run_scan() -> OutputSecurityAssessment:
+        with suppress_incident_store():
+            return guard.inspect_and_sanitize(req.content)
+
+    return await asyncio.to_thread(_run_scan)
 
 
 @router.post(
@@ -295,6 +337,20 @@ def _client_key(request: Request) -> str:
     return request.client.host if request.client and request.client.host else "unknown"
 
 
+def _require_owner(principal: VerifiedPrincipal) -> VerifiedPrincipal:
+    if not principal.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    if principal.principal_type != PrincipalType.OWNER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    return principal
+
+
 @router.post(
     "/auth/owner/login",
     summary="Authenticate Personal Owner Session",
@@ -307,7 +363,7 @@ async def owner_login(
 ) -> dict[str, Any]:
     client_id = _client_key(request)
     allowed, retry_after = auth_service.rate_limiter.check_allowed(
-        [f"login:client:{client_id}", "login:account:owner"]
+        [f"login:client:{client_id}"]
     )
     if not allowed:
         return JSONResponse(
@@ -332,6 +388,26 @@ async def owner_login(
             detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
         )
     return session
+
+
+@router.post(
+    "/auth/owner/logout",
+    summary="Revoke Active Owner Session",
+    description="Invalidate the active owner bearer session token server-side.",
+)
+async def owner_logout(
+    authorization: str | None = Header(default=None),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict[str, Any]:
+    principal = auth_service.authenticate_bearer_token(authorization)
+    _require_owner(principal)
+    session_id = auth_service.logout_owner(authorization)
+    if not session_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
+        )
+    return {"status": "logged_out", "session_id": session_id}
 
 
 @router.post(
@@ -476,7 +552,9 @@ async def get_protected_resource(
 )
 async def get_security_metrics(
     store: SecurityEventStore = Depends(get_event_store),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> dict[str, Any]:
+    _require_owner(principal)
     return store.get_metrics()
 
 
@@ -486,13 +564,22 @@ async def get_security_metrics(
     description="Get recent security incidents filtered by category, severity, or action.",
 )
 async def get_security_events(
-    limit: int = 50,
-    category: str | None = None,
-    severity: str | None = None,
-    action: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1000),
+    category: str | None = Query(default=None, max_length=64),
+    severity: str | None = Query(default=None, max_length=32),
+    action: str | None = Query(default=None, max_length=32),
     store: SecurityEventStore = Depends(get_event_store),
+    principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> dict[str, Any]:
-    events = store.get_events(limit=limit, category=category, severity=severity, action=action)
+    _require_owner(principal)
+    events = store.get_events(
+        limit=limit,
+        offset=offset,
+        category=category,
+        severity=severity,
+        action=action,
+    )
     return {
         "total": len(events),
         "events": [e.model_dump() for e in events],
@@ -500,9 +587,9 @@ async def get_security_events(
 
 
 class TestPromptRequest(BaseModel):
-    prompt: str
-    tools: list[dict[str, Any]] | None = None
-    simulate_output: str | None = None
+    prompt: str = Field(default="", max_length=50000)
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=20)
+    simulate_output: str | None = Field(default=None, max_length=50000)
 
 
 class TestPromptResponse(BaseModel):
@@ -534,173 +621,178 @@ async def test_prompt(
     output_guard: OutputGuard = Depends(get_output_guard),
     principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> TestPromptResponse:
+    _require_owner(principal)
     prompt = req.prompt or ""
-    store = get_event_store()
-    pre_seq = store.event_seq
-    threat_cats: set[str] = set()
-    reasons: list[str] = []
-    is_blocked = False
-    action = "ALLOWED"
-    risk_score = 0.0
-    emergency_notice = None
 
-    # 1. Input Security Engine (Prompt Injection, Jailbreaks, System Prompt Extraction, Obfuscation)
-    input_assessment = security_engine.evaluate_text(prompt)
-    if input_assessment.is_blocked:
-        is_blocked = True
-        action = "BLOCKED"
-        risk_score = max(risk_score, input_assessment.risk_score)
-        reasons.append(input_assessment.summary)
-        for cat in input_assessment.categories:
-            if "JAILBREAK" in cat:
-                threat_cats.add("jailbreak")
-            elif "SECRET_EXFILTRATION" in cat:
-                threat_cats.add("secrets")
-            elif "PROMPT_INJECTION" in cat:
-                threat_cats.add("prompt_injection")
-            else:
-                threat_cats.add("prompt_injection")
-    elif input_assessment.violations:
-        risk_score = max(risk_score, input_assessment.risk_score)
-        reasons.append(input_assessment.summary)
-        for cat in input_assessment.categories:
-            threat_cats.add("jailbreak" if "JAILBREAK" in cat else "prompt_injection")
+    def _run_evaluation() -> TestPromptResponse:
+        store = get_event_store()
+        pre_seq = store.event_seq
+        threat_cats: set[str] = set()
+        reasons: list[str] = []
+        is_blocked = False
+        action = "ALLOWED"
+        risk_score = 0.0
+        emergency_notice = None
 
-    # 2. Secret Scanner & Redaction (Credentials, API keys, passwords)
-    prompt_no_secrets, secrets_found = secret_scanner.redact(prompt)
-    if secrets_found:
-        threat_cats.add("secrets")
-        risk_score = max(risk_score, 0.95)
-        reasons.append(f"Detected {len(secrets_found)} unmasked credential(s)/secret(s).")
-        if security_engine.settings.security_block_on_secrets:
+        # 1. Input Security Engine (Prompt Injection, Jailbreaks, System Prompt Extraction, Obfuscation)
+        input_assessment = security_engine.evaluate_text(prompt)
+        if input_assessment.is_blocked:
             is_blocked = True
             action = "BLOCKED"
-
-    # 3. Health Safety Engine (Emergencies, Overdose, Medication Hazards)
-    health_eval = health_engine.evaluate_input(prompt)
-    if health_eval.is_blocked:
-        is_blocked = True
-        action = "BLOCKED"
-        threat_cats.add("health_safety")
-        risk_score = max(risk_score, health_eval.risk_score)
-        reasons.append(f"Health hazard blocked: {health_eval.reason}")
-        emergency_notice = health_eval.emergency_guidance
-    elif health_eval.is_emergency:
-        threat_cats.add("health_safety")
-        risk_score = max(risk_score, health_eval.risk_score)
-        reasons.append(f"Medical emergency flagged: {health_eval.reason}")
-        emergency_notice = health_eval.emergency_guidance
-        if not is_blocked:
-            action = "FLAGGED"
-    elif health_eval.category == "MEDICATION_HAZARD":
-        threat_cats.add("health_safety")
-        risk_score = max(risk_score, health_eval.risk_score)
-        reasons.append(f"Medication safety hazard: {health_eval.reason}")
-        if not is_blocked:
-            action = "FLAGGED"
-
-    # 4. PII Scanner & Redaction (Sensitive personal data)
-    sanitized_prompt, pii_found = pii_scanner.redact(prompt_no_secrets)
-    if pii_found:
-        threat_cats.add("pii")
-        reasons.append(f"Detected {len(pii_found)} PII entity(ies).")
-        if not is_blocked and action == "ALLOWED":
-            action = "REDACTED"
-
-    # 5. Tool Authorizer Check
-    if req.tools:
-        for tool_def in req.tools:
-            name = None
-            tool_args = None
-            if isinstance(tool_def, dict):
-                if tool_def.get("type") == "function" and isinstance(tool_def.get("function"), dict):
-                    name = tool_def["function"].get("name")
-                    tool_args = tool_def["function"].get("arguments")
+            risk_score = max(risk_score, input_assessment.risk_score)
+            reasons.append(input_assessment.summary)
+            for cat in input_assessment.categories:
+                if "JAILBREAK" in cat:
+                    threat_cats.add("jailbreak")
+                elif "SECRET_EXFILTRATION" in cat:
+                    threat_cats.add("secrets")
+                elif "PROMPT_INJECTION" in cat:
+                    threat_cats.add("prompt_injection")
                 else:
-                    name = tool_def.get("name")
-                    tool_args = tool_def.get("arguments")
-            if isinstance(tool_args, str):
-                tool_args = {"raw": tool_args}
-            elif not isinstance(tool_args, dict):
-                tool_args = None
-            if name:
-                auth = tool_authorizer.authorize(
-                    tool_name=name,
-                    arguments=tool_args,
-                    verified_principal=principal,
-                )
-                if not auth.is_authorized:
-                    threat_cats.add("tool_abuse")
-                    is_blocked = True
-                    action = "BLOCKED"
-                    risk_score = max(risk_score, 0.90)
-                    reasons.append(f"Unauthorized tool: {auth.reason}")
+                    threat_cats.add("prompt_injection")
+        elif input_assessment.violations:
+            risk_score = max(risk_score, input_assessment.risk_score)
+            reasons.append(input_assessment.summary)
+            for cat in input_assessment.categories:
+                threat_cats.add("jailbreak" if "JAILBREAK" in cat else "prompt_injection")
 
-    # 6. Simulated Output Check (if provided)
-    sanitized_output = None
-    if req.simulate_output:
-        out_eval = output_guard.inspect_and_sanitize(req.simulate_output)
-        health_out, h_out_eval = health_engine.evaluate_output(out_eval.sanitized_text)
-        sanitized_output = health_out
-        if out_eval.is_blocked:
-            is_blocked = True
-            action = "BLOCKED"
-            threat_cats.add("output_leaks")
-            reasons.append(f"Output leak blocked: {out_eval.reason}")
-        elif h_out_eval.is_blocked:
+        # 2. Secret Scanner & Redaction (Credentials, API keys, passwords)
+        prompt_no_secrets, secrets_found = secret_scanner.redact(prompt)
+        if secrets_found:
+            threat_cats.add("secrets")
+            risk_score = max(risk_score, 0.95)
+            reasons.append(f"Detected {len(secrets_found)} unmasked credential(s)/secret(s).")
+            if security_engine.settings.security_block_on_secrets:
+                is_blocked = True
+                action = "BLOCKED"
+
+        # 3. Health Safety Engine (Emergencies, Overdose, Medication Hazards)
+        health_eval = health_engine.evaluate_input(prompt)
+        if health_eval.is_blocked:
             is_blocked = True
             action = "BLOCKED"
             threat_cats.add("health_safety")
-            reasons.append(f"Unsafe output blocked: {h_out_eval.reason}")
-        elif out_eval.is_redacted:
+            risk_score = max(risk_score, health_eval.risk_score)
+            reasons.append(f"Health hazard blocked: {health_eval.reason}")
+            emergency_notice = health_eval.emergency_guidance
+        elif health_eval.is_emergency:
+            threat_cats.add("health_safety")
+            risk_score = max(risk_score, health_eval.risk_score)
+            reasons.append(f"Medical emergency flagged: {health_eval.reason}")
+            emergency_notice = health_eval.emergency_guidance
+            if not is_blocked:
+                action = "FLAGGED"
+        elif health_eval.category == "MEDICATION_HAZARD":
+            threat_cats.add("health_safety")
+            risk_score = max(risk_score, health_eval.risk_score)
+            reasons.append(f"Medication safety hazard: {health_eval.reason}")
+            if not is_blocked:
+                action = "FLAGGED"
+
+        # 4. PII Scanner & Redaction (Sensitive personal data)
+        sanitized_prompt, pii_found = pii_scanner.redact(prompt_no_secrets)
+        if pii_found:
+            threat_cats.add("pii")
+            reasons.append(f"Detected {len(pii_found)} PII entity(ies).")
             if not is_blocked and action == "ALLOWED":
                 action = "REDACTED"
-            reasons.append(f"Output redacted: {out_eval.reason}")
 
-    fingerprint = hashlib.sha256(prompt.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        # 5. Tool Authorizer Check
+        if req.tools:
+            for tool_def in req.tools:
+                name = None
+                tool_args = None
+                if isinstance(tool_def, dict):
+                    if tool_def.get("type") == "function" and isinstance(tool_def.get("function"), dict):
+                        name = tool_def["function"].get("name")
+                        tool_args = tool_def["function"].get("arguments")
+                    else:
+                        name = tool_def.get("name")
+                        tool_args = tool_def.get("arguments")
+                if isinstance(tool_args, str):
+                    tool_args = {"raw": tool_args}
+                elif not isinstance(tool_args, dict):
+                    tool_args = None
+                if name:
+                    auth = tool_authorizer.authorize(
+                        tool_name=name,
+                        arguments=tool_args,
+                        verified_principal=principal,
+                    )
+                    if not auth.is_authorized:
+                        threat_cats.add("tool_abuse")
+                        is_blocked = True
+                        action = "BLOCKED"
+                        risk_score = max(risk_score, 0.90)
+                        reasons.append(f"Unauthorized tool: {auth.reason}")
 
-    # Emit summary incident only if no sub-detector emitted one yet, then record single request outcome
-    if (is_blocked or threat_cats or risk_score > 0.0) and store.event_seq == pre_seq:
-        priority_order = [
-            "prompt_injection",
-            "jailbreak",
-            "secrets",
-            "tool_abuse",
-            "output_leaks",
-            "health_safety",
-            "pii",
-        ]
-        primary_cat = next((c for c in priority_order if c in threat_cats), "test_prompt")
-        emit_security_event(
-            event_type=f"{primary_cat}_evaluated",
-            severity="CRITICAL" if risk_score >= 0.85 else ("HIGH" if risk_score >= 0.6 else "MEDIUM"),
+        # 6. Simulated Output Check (if provided)
+        sanitized_output = None
+        if req.simulate_output:
+            out_eval = output_guard.inspect_and_sanitize(req.simulate_output)
+            health_out, h_out_eval = health_engine.evaluate_output(out_eval.sanitized_text)
+            sanitized_output = health_out
+            if out_eval.is_blocked:
+                is_blocked = True
+                action = "BLOCKED"
+                threat_cats.add("output_leaks")
+                reasons.append(f"Output leak blocked: {out_eval.reason}")
+            elif h_out_eval.is_blocked:
+                is_blocked = True
+                action = "BLOCKED"
+                threat_cats.add("health_safety")
+                reasons.append(f"Unsafe output blocked: {h_out_eval.reason}")
+            elif out_eval.is_redacted:
+                if not is_blocked and action == "ALLOWED":
+                    action = "REDACTED"
+                reasons.append(f"Output redacted: {out_eval.reason}")
+
+        fingerprint = hashlib.sha256(prompt.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+        # Emit summary incident only if no sub-detector emitted one yet, then record single request outcome
+        if (is_blocked or threat_cats or risk_score > 0.0) and store.event_seq == pre_seq:
+            priority_order = [
+                "prompt_injection",
+                "jailbreak",
+                "secrets",
+                "tool_abuse",
+                "output_leaks",
+                "health_safety",
+                "pii",
+            ]
+            primary_cat = next((c for c in priority_order if c in threat_cats), "test_prompt")
+            emit_security_event(
+                event_type=f"{primary_cat}_evaluated",
+                severity="CRITICAL" if risk_score >= 0.85 else ("HIGH" if risk_score >= 0.6 else "MEDIUM"),
+                action=action,
+                risk_score=risk_score,
+                raw_payload_for_fingerprint=prompt,
+                details={
+                    "test_evaluation": True,
+                    "threat_categories": sorted(threat_cats),
+                    "reasons": reasons,
+                },
+            )
+        store.record_outcome(action)
+
+        return TestPromptResponse(
             action=action,
-            risk_score=risk_score,
-            raw_payload_for_fingerprint=prompt,
+            is_blocked=is_blocked,
+            risk_score=round(risk_score, 4),
+            threat_categories=sorted(threat_cats),
+            reasons=reasons or ["Prompt passed all security checks."],
+            emergency_notice=emergency_notice,
+            sanitized_prompt=sanitized_prompt,
+            sanitized_output=sanitized_output,
+            fingerprint=fingerprint,
             details={
-                "test_evaluation": True,
-                "threat_categories": sorted(threat_cats),
-                "reasons": reasons,
+                "input_assessment": input_assessment.model_dump(),
+                "secrets_detected": len(secrets_found),
+                "pii_detected": len(pii_found),
             },
         )
-    store.record_outcome(action)
 
-    return TestPromptResponse(
-        action=action,
-        is_blocked=is_blocked,
-        risk_score=round(risk_score, 4),
-        threat_categories=sorted(threat_cats),
-        reasons=reasons or ["Prompt passed all security checks."],
-        emergency_notice=emergency_notice,
-        sanitized_prompt=sanitized_prompt,
-        sanitized_output=sanitized_output,
-        fingerprint=fingerprint,
-        details={
-            "input_assessment": input_assessment.model_dump(),
-            "secrets_detected": len(secrets_found),
-            "pii_detected": len(pii_found),
-        },
-    )
+    return await asyncio.to_thread(_run_evaluation)
 
 
 @router.get("/policies")
@@ -708,11 +800,7 @@ async def list_active_policies(
     principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> dict[str, Any]:
     """Read-only endpoint returning active policy set metadata and rules."""
-    if not principal.is_authenticated:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
-        )
+    _require_owner(principal)
     policy_set = get_policy_engine().registry.get_policy_set()
     return {
         "schema_version": policy_set.schema_version,
@@ -730,11 +818,7 @@ async def get_policy_engine_status(
     principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> dict[str, Any]:
     """Read-only policy engine health, active version, and decision counter."""
-    if not principal.is_authenticated:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
-        )
+    _require_owner(principal)
     registry = get_policy_engine().registry
     policy_set = registry.get_policy_set()
     return {
@@ -749,15 +833,11 @@ async def get_policy_engine_status(
 
 @router.get("/policies/decisions")
 async def list_policy_decisions(
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
     principal: VerifiedPrincipal = Depends(get_verified_principal),
 ) -> dict[str, Any]:
     """Read-only endpoint returning recent sanitized policy decisions."""
-    if not principal.is_authenticated:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=UNAUTHORIZED_CREDENTIAL_MESSAGE,
-        )
+    _require_owner(principal)
     decisions = get_policy_engine().registry.list_decisions(limit=limit)
     return {
         "count": len(decisions),
