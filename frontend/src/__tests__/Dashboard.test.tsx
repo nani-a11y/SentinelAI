@@ -156,6 +156,10 @@ describe("SentinelAI Web Security Dashboard", () => {
 
   async function signIn() {
     render(<App />);
+    const openSignIn = screen.queryByRole("button", { name: "Sign in" });
+    if (openSignIn) {
+      fireEvent.click(openSignIn);
+    }
     const pwdInput = screen.getByLabelText("Owner Password");
     fireEvent.change(pwdInput, { target: { value: "OwnerSecret#2026" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
@@ -185,6 +189,10 @@ describe("SentinelAI Web Security Dashboard", () => {
   it("escapes untrusted XSS payloads in Audit Explorer table and detail modal", async () => {
     installFetchMock();
     const { container } = render(<App />);
+    const openSignIn = screen.queryByRole("button", { name: "Sign in" });
+    if (openSignIn) {
+      fireEvent.click(openSignIn);
+    }
     fireEvent.change(screen.getByLabelText("Owner Password"), {
       target: { value: "OwnerSecret#2026" },
     });
