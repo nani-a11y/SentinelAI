@@ -22,6 +22,10 @@ from sentinelai.database import close_db_engine
 from sentinelai.exceptions import register_exception_handlers
 from sentinelai.logging import setup_logging
 from sentinelai.mcp import create_mcp_http_app, create_mcp_server
+from sentinelai.monitoring.service import get_monitoring_service
+from sentinelai.persistence import PersistenceRepository, PersistenceWorker
+from sentinelai.policy.engine import get_policy_engine
+from sentinelai.security.authorization import get_auth_service
 from sentinelai.security.events import get_event_store
 
 logger = logging.getLogger("sentinelai.app")
@@ -51,6 +55,54 @@ CONSOLE_CSP_POLICY = (
 )
 
 
+async def _attach_persistence(persistence_worker: PersistenceWorker) -> None:
+    """Hydrate runtime security state from durable storage and wire async write hooks."""
+    repo = PersistenceRepository()
+    monitoring = get_monitoring_service()
+    policy_registry = get_policy_engine().registry
+    auth_service = get_auth_service()
+
+    try:
+        events_desc = await repo.list_audit_events(limit=100, offset=0)
+        alerts = await repo.list_alerts(limit=500)
+        active_ps = await repo.get_active_policy_set()
+        decisions = await repo.list_policy_decisions(limit=256)
+        agents = await repo.list_agents()
+        sessions = await repo.list_auth_sessions()
+    except Exception as exc:
+        logger.warning(
+            "Persistence hydration skipped (%s); running in-memory.",
+            type(exc).__name__,
+        )
+        return
+
+    monitoring.hydrate_from_persistence(events=list(reversed(events_desc)), alerts=alerts)
+    policy_registry.hydrate(policy_set=active_ps, decisions=list(reversed(decisions)))
+    auth_service.hydrate_persistence(agents=agents, sessions=sessions)
+
+    monitoring.set_persistence_hooks(
+        on_event=lambda ev: persistence_worker.enqueue(lambda e=ev: repo.persist_audit_event(e)),
+        on_alert=lambda al: persistence_worker.enqueue(lambda a=al: repo.upsert_alert(a)),
+    )
+    policy_registry.set_persistence_hooks(
+        on_policy_set=lambda ps: persistence_worker.enqueue(lambda p=ps: repo.save_policy_set(p, activate=True)),
+        on_decision=lambda dec: persistence_worker.enqueue(lambda d=dec: repo.persist_policy_decision(d)),
+    )
+    auth_service.set_persistence_hooks(
+        on_session_created=lambda s: persistence_worker.enqueue(lambda rec=s: repo.upsert_auth_session(rec)),
+        on_session_revoked=lambda sid, ts: persistence_worker.enqueue(
+            lambda s_id=sid, r_ts=ts: repo.revoke_auth_session(s_id, r_ts)
+        ),
+        on_agent_upserted=lambda ag: persistence_worker.enqueue(lambda rec=ag: repo.upsert_agent(rec)),
+    )
+
+
+def _detach_persistence() -> None:
+    get_monitoring_service().set_persistence_hooks()
+    get_policy_engine().registry.set_persistence_hooks()
+    get_auth_service().set_persistence_hooks()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan context manager for startup and shutdown."""
@@ -65,14 +117,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     for warning in settings.validate_production_config():
         logger.warning("Production configuration notice: %s", warning)
+    for warning in settings.validate_persistence_security():
+        logger.warning("Persistence security notice: %s", warning)
+    persistence_worker = PersistenceWorker()
+    persistence_worker.start()
+    app.state.persistence_worker = persistence_worker
+    await _attach_persistence(persistence_worker)
     mcp_server = getattr(app.state, "mcp_server", None)
-    if mcp_server is not None:
-        async with mcp_server.session_manager.run():
+    try:
+        if mcp_server is not None:
+            async with mcp_server.session_manager.run():
+                yield
+        else:
             yield
-    else:
-        yield
-    logger.info("Shutting down %s", settings.app_name)
-    await close_db_engine()
+    finally:
+        logger.info("Shutting down %s", settings.app_name)
+        _detach_persistence()
+        await persistence_worker.stop(timeout_seconds=5.0)
+        await close_db_engine()
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from sentinelai.monitoring.alerts import SecurityAlertManager
@@ -67,6 +68,28 @@ class SecurityMonitoringService:
     ) -> None:
         self.audit_log = audit_log or DurableAuditLog()
         self.alert_manager = alert_manager or SecurityAlertManager()
+        self._on_event_persist: Callable[[AuditEvent], None] | None = None
+        self._on_alert_persist: Callable[[SecurityAlert], None] | None = None
+
+    def set_persistence_hooks(
+        self,
+        *,
+        on_event: Callable[[AuditEvent], None] | None = None,
+        on_alert: Callable[[SecurityAlert], None] | None = None,
+    ) -> None:
+        self._on_event_persist = on_event
+        self._on_alert_persist = on_alert
+
+    def hydrate_from_persistence(
+        self,
+        *,
+        events: list[AuditEvent] | None = None,
+        alerts: list[SecurityAlert] | None = None,
+    ) -> None:
+        if events is not None:
+            self.audit_log.hydrate_events(events)
+        if alerts is not None:
+            self.alert_manager.hydrate_alerts(alerts)
 
     def record_event(
         self,
@@ -103,7 +126,12 @@ class SecurityMonitoringService:
         ev = AuditEvent(**kwargs)
         stored = self.audit_log.append(ev)
         if stored is not None:
-            self.alert_manager.evaluate_event(stored)
+            if self._on_event_persist is not None:
+                self._on_event_persist(stored)
+            triggered = self.alert_manager.evaluate_event(stored)
+            if self._on_alert_persist is not None:
+                for al in triggered:
+                    self._on_alert_persist(al)
         return stored
 
     def ingest_security_event(self, event: SecurityEvent) -> AuditEvent | None:
@@ -176,18 +204,24 @@ class SecurityMonitoringService:
         return self.alert_manager.list_alerts(status=status, severity=severity, limit=limit)
 
     def acknowledge_alert(self, alert_id: str, *, actor_id: str) -> SecurityAlert | None:
-        return self.alert_manager.acknowledge_alert(
+        al = self.alert_manager.acknowledge_alert(
             alert_id, actor_id=sanitize_log_string(actor_id, max_len=128)
         )
+        if al is not None and self._on_alert_persist is not None:
+            self._on_alert_persist(al)
+        return al
 
     def resolve_alert(
         self, alert_id: str, *, actor_id: str, note: str = ""
     ) -> SecurityAlert | None:
-        return self.alert_manager.resolve_alert(
+        al = self.alert_manager.resolve_alert(
             alert_id,
             actor_id=sanitize_log_string(actor_id, max_len=128),
             note=sanitize_log_string(note, max_len=256),
         )
+        if al is not None and self._on_alert_persist is not None:
+            self._on_alert_persist(al)
+        return al
 
     def get_summary(self) -> MonitoringSummary:
         total, all_events = self.audit_log.query_events(limit=100, offset=0)

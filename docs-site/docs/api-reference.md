@@ -7,7 +7,8 @@ All HTTP endpoints listed below are verified directly against `src/sentinelai/ap
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/` | Public | Application metadata & route links |
-| `GET` | `/health` | Public | API and database connectivity health (`health.py`) |
+| `GET` | `/health` | Public | Application and database connectivity health (`200`, sanitized `health.py`) |
+| `GET` | `/ready` | Public | Readiness probe (`200 ready` / `503 not_ready`, no internal infra details) |
 | `GET` | `/dashboard`, `/privacy`, `/terms` | Public | Built-in server-rendered dashboard & legal pages |
 | `GET` | `/console/` | Public (UI) | Phase 7 Security Operations Console (when built); API calls require Owner token |
 

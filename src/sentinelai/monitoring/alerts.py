@@ -274,6 +274,16 @@ class SecurityAlertManager:
                 counts[al.status.value] = counts.get(al.status.value, 0) + 1
             return counts
 
+    def hydrate_alerts(self, alerts: list[SecurityAlert]) -> None:
+        """Load previously persisted security alerts."""
+        with self._lock:
+            self._alerts.clear()
+            self._by_id.clear()
+            for al in alerts:
+                copy_al = al.model_copy(deep=True)
+                self._alerts.append(copy_al)
+                self._by_id[copy_al.alert_id] = copy_al
+
     def clear(self) -> None:
         with self._lock:
             self._alerts.clear()

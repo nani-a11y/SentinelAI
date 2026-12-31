@@ -1,5 +1,6 @@
 from typing import Any
 from fastapi import APIRouter, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from sentinelai.config import get_settings
@@ -43,3 +44,23 @@ async def get_health() -> dict[str, Any]:
         "environment": settings.environment,
         "database": db_result,
     }
+
+
+@router.get(
+    "/ready",
+    status_code=status.HTTP_200_OK,
+    summary="Service Readiness Check",
+    description="Returns 200 when database connectivity is ready, or 503 when unavailable.",
+)
+async def get_readiness() -> JSONResponse:
+    """Readiness probe for orchestrators and load balancers (no internal infra details)."""
+    db_result = await check_db_health()
+    if db_result["status"] == "connected":
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ready", "database": "connected"},
+        )
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"status": "not_ready", "database": "unavailable"},
+    )
