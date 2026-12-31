@@ -4,9 +4,10 @@ import { ApiError, monitoringClient } from "../api/monitoringClient";
 interface LoginPanelProps {
   onAuthenticated: (token: string) => void;
   sessionMessage?: string | null;
+  onBack?: () => void;
 }
 
-export function LoginPanel({ onAuthenticated, sessionMessage }: LoginPanelProps) {
+export function LoginPanel({ onAuthenticated, sessionMessage, onBack }: LoginPanelProps) {
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +85,17 @@ export function LoginPanel({ onAuthenticated, sessionMessage }: LoginPanelProps)
           Session credentials are kept strictly in browser memory and are never written to
           localStorage.
         </p>
+
+        {onBack && (
+          <button
+            type="button"
+            className="btn"
+            style={{ width: "100%", marginTop: 10 }}
+            onClick={onBack}
+          >
+            Back to overview
+          </button>
+        )}
       </div>
     </div>
   );

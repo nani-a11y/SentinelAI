@@ -92,8 +92,9 @@ export interface MonitoringSummary {
 
 export interface OwnerLoginResponse {
   access_token: string;
-  token_type: string;
-  expires_in_seconds: number;
+  session_id: string;
+  expires_at: string;
+  scoped_permissions: string[];
 }
 
 export class ApiError extends Error {
@@ -116,12 +117,28 @@ async function parseErrorMessage(resp: Response): Promise<string> {
     return "Access denied. Owner privileges are required for this operation.";
   }
   if (resp.status === 429) {
-    return "Too many authentication attempts. Please wait before trying again.";
+    const retryAfter = resp.headers.get("Retry-After");
+    return retryAfter
+      ? `Too many authentication attempts. Please wait ${retryAfter}s before trying again.`
+      : "Too many authentication attempts. Please wait before trying again.";
   }
   try {
     const body = (await resp.json()) as {
+      error?: {
+        code?: string;
+        message?: string;
+        details?: Array<{ msg?: string }> | Record<string, unknown> | null;
+      };
       detail?: string | Array<{ msg?: string }>;
     };
+    if (body.error) {
+      if (Array.isArray(body.error.details) && body.error.details.length > 0) {
+        return body.error.details.map((item) => item.msg || "Validation error").join("; ");
+      }
+      if (typeof body.error.message === "string" && body.error.message.trim()) {
+        return body.error.message;
+      }
+    }
     if (typeof body.detail === "string" && body.detail.trim()) {
       return body.detail;
     }
@@ -172,6 +189,14 @@ export const monitoringClient = {
     return requestJson<OwnerLoginResponse>("/v1/auth/owner/login", {
       method: "POST",
       body: { password },
+      signal,
+    });
+  },
+
+  logoutOwner(token: string, signal?: AbortSignal): Promise<{ status: string; session_id: string }> {
+    return requestJson<{ status: string; session_id: string }>("/v1/auth/owner/logout", {
+      method: "POST",
+      token,
       signal,
     });
   },

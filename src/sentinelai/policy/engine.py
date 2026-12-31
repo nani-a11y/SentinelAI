@@ -154,6 +154,38 @@ class PolicyEngine:
             latency_ms=elapsed_ms,
         )
         self.registry.record_decision(decision)
+        try:
+            from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+            from sentinelai.monitoring.service import get_monitoring_service
+
+            if outcome == PolicyOutcome.ALLOW:
+                audit_outcome = AuditOutcome.ALLOWED
+                audit_severity = AuditSeverity.INFO
+            elif outcome == PolicyOutcome.QUARANTINE:
+                audit_outcome = AuditOutcome.QUARANTINED
+                audit_severity = AuditSeverity.HIGH
+            elif outcome == PolicyOutcome.DENY:
+                audit_outcome = AuditOutcome.DENIED
+                audit_severity = AuditSeverity.HIGH
+            else:
+                audit_outcome = AuditOutcome.DENIED
+                audit_severity = AuditSeverity.MEDIUM
+
+            get_monitoring_service().record_event(
+                event_type=f"policy_{outcome.value.lower()}",
+                severity=audit_severity,
+                outcome=audit_outcome,
+                actor_id=decision.evaluated_principal_id,
+                target=decision.target,
+                policy_decision_id=decision.decision_id,
+                metadata={
+                    "policy_id": policy_id,
+                    "reason_code": reason_code,
+                    "requested_action": decision.requested_action,
+                },
+            )
+        except Exception as exc:
+            logger.warning("Policy decision audit recording failed: %s", type(exc).__name__)
         return decision
 
     def _check_hard_invariants(

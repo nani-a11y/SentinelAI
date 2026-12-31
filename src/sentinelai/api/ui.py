@@ -1475,7 +1475,7 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
 
         <div class="toolbar">
           <span class="status-tag" id="serviceStatusBadge" aria-live="polite"><span class="status-square"></span><span id="serviceStatusText">CHECKING STATUS</span></span>
-          <span class="sync-meta" id="lastSyncLabel">Synced: --:--:--</span>
+          <span class="sync-meta" id="lastSyncLabel">Auth required</span>
           <label class="toggle-label">
             <input type="checkbox" id="autoRefreshToggle" checked>
             Auto-refresh (3s)
@@ -1484,6 +1484,12 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
             {ICONS["refresh"]}
             <span>Refresh</span>
           </button>
+          <form id="legacyAuthForm" onsubmit="event.preventDefault(); signInLegacyOwner();" style="display:inline-flex;gap:6px;align-items:center;">
+            <input type="password" id="legacyOwnerPassword" placeholder="Owner password" aria-label="Owner password" autocomplete="current-password" style="padding:5px 8px;border:1px solid #d4d4d0;font-size:0.8rem;" />
+            <button type="submit" class="btn btn-primary btn-sm" id="legacySignInBtn">Sign In</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="legacySignOutBtn" onclick="signOutLegacyOwner()" style="display:none;">Sign Out</button>
+          </form>
+          <a href="/console/" class="btn btn-secondary btn-sm">Operations Console</a>
         </div>
       </div>
 
@@ -1509,15 +1515,15 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
           <div class="showcase-metrics">
             <div>
               <div class="sc-metric-k">Block Rate</div>
-              <div class="sc-metric-v" id="showcaseBlockRate">0.0%</div>
+              <div class="sc-metric-v" id="showcaseBlockRate">--</div>
             </div>
             <div>
               <div class="sc-metric-k">Peak Risk</div>
-              <div class="sc-metric-v" id="showcasePeakRisk">0.00</div>
+              <div class="sc-metric-v" id="showcasePeakRisk">--</div>
             </div>
             <div>
               <div class="sc-metric-k">Audit Buffer</div>
-              <div class="sc-metric-v" id="showcaseEventTotal">0</div>
+              <div class="sc-metric-v" id="showcaseEventTotal">--</div>
             </div>
           </div>
         </div>
@@ -1879,13 +1885,111 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
       document.getElementById("lastSyncLabel").textContent = `Synced: ${utc} UTC`;
     }
 
+    let ownerAccessToken = null;
+
+    function updateAuthControls() {
+      const pwdInput = document.getElementById("legacyOwnerPassword");
+      const signInBtn = document.getElementById("legacySignInBtn");
+      const signOutBtn = document.getElementById("legacySignOutBtn");
+      const signedIn = Boolean(ownerAccessToken);
+      if (pwdInput) pwdInput.style.display = signedIn ? "none" : "inline-block";
+      if (signInBtn) signInBtn.style.display = signedIn ? "none" : "inline-flex";
+      if (signOutBtn) signOutBtn.style.display = signedIn ? "inline-flex" : "none";
+    }
+
+    function resetMetricsToUnavailable(statusMsg) {
+      const ids = [
+        "kpiTotalRequests",
+        "kpiBlockedRequests",
+        "kpiAllowedRequests",
+        "kpiAvgRisk",
+        "kpiTotalIncidents",
+        "showcaseBlockRate",
+        "showcasePeakRisk",
+        "showcaseEventTotal",
+        "catPromptInjection",
+        "catJailbreak",
+        "catPII",
+        "catSecrets",
+        "catToolAbuse",
+        "catOutputLeaks",
+        "catHealthSafety",
+      ];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = "--";
+      }
+      const kpiMax = document.getElementById("kpiMaxRisk");
+      if (kpiMax) kpiMax.textContent = "Peak Risk: --";
+      const kpiCrit = document.getElementById("kpiCriticalCount");
+      if (kpiCrit) kpiCrit.textContent = "-- Critical";
+      const kpiRate = document.getElementById("kpiBlockRate");
+      if (kpiRate) kpiRate.textContent = "-- block rate";
+      const tbody = document.getElementById("incidentsTableBody");
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-state">${escapeHtml(statusMsg)}</td></tr>`;
+      }
+      const countBadge = document.getElementById("incidentCountBadge");
+      if (countBadge) countBadge.textContent = "--";
+    }
+
+    async function signInLegacyOwner() {
+      const pwdInput = document.getElementById("legacyOwnerPassword");
+      const password = pwdInput ? pwdInput.value : "";
+      clearErrorBanner();
+      if (!password.trim()) {
+        showErrorBanner("Enter the SentinelAI owner password to sign in.");
+        return;
+      }
+      try {
+        const res = await fetch("/v1/auth/owner/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+        });
+        if (pwdInput) pwdInput.value = "";
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          const msg = err.error?.message || err.detail || res.statusText;
+          showErrorBanner(`Owner sign-in failed: ${msg}`);
+          return;
+        }
+        const data = await res.json();
+        ownerAccessToken = data.access_token || null;
+        updateAuthControls();
+        await fetchMetricsAndEvents();
+      } catch (err) {
+        showErrorBanner(`Owner sign-in failed: ${err.message}`);
+      }
+    }
+
+    async function signOutLegacyOwner() {
+      const tokenToRevoke = ownerAccessToken;
+      ownerAccessToken = null;
+      updateAuthControls();
+      resetMetricsToUnavailable("Signed out. Owner sign-in required.");
+      const syncEl = document.getElementById("lastSyncLabel");
+      if (syncEl) syncEl.textContent = "Auth required";
+      if (tokenToRevoke) {
+        await fetch("/v1/auth/owner/logout", {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${tokenToRevoke}` },
+        }).catch(() => {});
+      }
+    }
+
     async function fetchServiceHealth() {
       const badge = document.getElementById("serviceStatusBadge");
       const text = document.getElementById("serviceStatusText");
       const chip = document.getElementById("showcaseStatusText");
       try {
         const res = await fetch("/health");
-        if (!res.ok) return;
+        if (!res.ok) {
+          badge.classList.add("degraded");
+          text.textContent = `STATUS CHECK FAILED (${res.status})`;
+          if (chip) chip.textContent = "ERROR";
+          return;
+        }
         const h = await res.json();
         if (h.status === "healthy") {
           badge.classList.remove("degraded");
@@ -1904,29 +2008,50 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
     }
 
     async function fetchMetricsAndEvents() {
+      const syncEl = document.getElementById("lastSyncLabel");
+      if (!ownerAccessToken) {
+        resetMetricsToUnavailable("Authentication required. Sign in as SentinelAI owner or use /console/.");
+        if (syncEl) syncEl.textContent = "Auth required";
+        return;
+      }
       try {
         const cat = document.getElementById("filterCategory").value;
         const sev = document.getElementById("filterSeverity").value;
         const act = document.getElementById("filterAction").value;
+        const authHeaders = { "Authorization": `Bearer ${ownerAccessToken}` };
 
         const [metricsRes, eventsRes] = await Promise.all([
-          fetch("/v1/security/metrics"),
-          fetch(`/v1/security/events?limit=100&category=${encodeURIComponent(cat)}&severity=${encodeURIComponent(sev)}&action=${encodeURIComponent(act)}`)
+          fetch("/v1/security/metrics", { headers: authHeaders }),
+          fetch(`/v1/security/events?limit=100&category=${encodeURIComponent(cat)}&severity=${encodeURIComponent(sev)}&action=${encodeURIComponent(act)}`, { headers: authHeaders })
         ]);
 
-        if (metricsRes.ok) {
-          const m = await metricsRes.json();
-          renderMetrics(m);
+        if (metricsRes.status === 401 || metricsRes.status === 403 || eventsRes.status === 401 || eventsRes.status === 403) {
+          ownerAccessToken = null;
+          updateAuthControls();
+          resetMetricsToUnavailable("Owner authentication required or session expired.");
+          if (syncEl) syncEl.textContent = "Auth required";
+          showErrorBanner("Owner authentication required to load telemetry and incident history.");
+          return;
         }
 
-        if (eventsRes.ok) {
-          const e = await eventsRes.json();
-          currentEvents = e.events || [];
-          filterLocalEvents();
+        if (!metricsRes.ok || !eventsRes.ok) {
+          const code = !metricsRes.ok ? metricsRes.status : eventsRes.status;
+          resetMetricsToUnavailable(`Telemetry unavailable (HTTP ${code}).`);
+          if (syncEl) syncEl.textContent = `Sync failed (${code})`;
+          showErrorBanner(`Failed to synchronize dashboard telemetry (HTTP ${code}).`);
+          return;
         }
+
+        const m = await metricsRes.json();
+        const e = await eventsRes.json();
+        renderMetrics(m);
+        currentEvents = e.events || [];
+        filterLocalEvents();
         updateSyncTimestamp();
       } catch (err) {
-        console.error("Failed to fetch dashboard data:", err);
+        resetMetricsToUnavailable("Telemetry sync failed due to network error.");
+        if (syncEl) syncEl.textContent = "Sync failed";
+        showErrorBanner(`Failed to fetch dashboard data: ${err.message}`);
       }
     }
 
@@ -2062,6 +2187,11 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
         return;
       }
 
+      if (!ownerAccessToken) {
+        showErrorBanner("Owner sign-in required before running prompt evaluation.");
+        return;
+      }
+
       btn.disabled = true;
       btn.textContent = "Evaluating...";
 
@@ -2072,13 +2202,21 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
 
         const res = await fetch("/v1/security/test-prompt", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${ownerAccessToken}`
+          },
           body: JSON.stringify(body)
         });
 
         if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            ownerAccessToken = null;
+            updateAuthControls();
+          }
           const err = await res.json().catch(() => ({}));
-          showErrorBanner(`Evaluation request failed: ${err.message || res.statusText}`);
+          const msg = err.error?.message || err.detail || res.statusText;
+          showErrorBanner(`Evaluation request failed: ${msg}`);
           return;
         }
 
@@ -2156,6 +2294,7 @@ def render_dashboard_html(app_version: str = "0.1.0") -> str:
     });
 
     syncCategorySelection();
+    updateAuthControls();
     fetchDashboardData(false);
     const urlParams = new URLSearchParams(window.location.search);
     const demoSample = urlParams.get("demo");

@@ -32,7 +32,9 @@ export function IntegrityPanel({ token, onUnauthorized }: IntegrityPanelProps) {
         }
         setError(err instanceof Error ? err.message : "Failed to verify audit integrity.");
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
       }
     },
     [token, onUnauthorized]
@@ -69,6 +71,10 @@ export function IntegrityPanel({ token, onUnauthorized }: IntegrityPanelProps) {
         <div className="banner banner-error" role="alert">
           {error}
         </div>
+      )}
+
+      {loading && !result && (
+        <div className="empty-state">Verifying audit chain integrity...</div>
       )}
 
       {result && (

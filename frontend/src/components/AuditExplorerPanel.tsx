@@ -22,6 +22,12 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
   const [actorId, setActorId] = useState("");
   const [startTime, setStartTime] = useState("");
   const [endTime, setEndTime] = useState("");
+  const [appliedText, setAppliedText] = useState({
+    eventType: "",
+    actorId: "",
+    startTime: "",
+    endTime: "",
+  });
   const [offset, setOffset] = useState(0);
 
   const [events, setEvents] = useState<AuditEvent[]>([]);
@@ -41,10 +47,10 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
           {
             severity,
             outcome,
-            event_type: eventType,
-            actor_id: actorId,
-            start_time: startTime,
-            end_time: endTime,
+            event_type: appliedText.eventType,
+            actor_id: appliedText.actorId,
+            start_time: appliedText.startTime,
+            end_time: appliedText.endTime,
             limit: PAGE_SIZE,
             offset: nextOffset,
           },
@@ -60,10 +66,12 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
         }
         setError(err instanceof Error ? err.message : "Failed to load audit events.");
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
       }
     },
-    [token, severity, outcome, eventType, actorId, startTime, endTime, onUnauthorized]
+    [token, severity, outcome, appliedText, onUnauthorized]
   );
 
   useEffect(() => {
@@ -87,7 +95,12 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();
     setOffset(0);
-    void fetchEvents(0);
+    setAppliedText({
+      eventType,
+      actorId,
+      startTime,
+      endTime,
+    });
   }
 
   function handleReset() {
@@ -97,6 +110,12 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
     setActorId("");
     setStartTime("");
     setEndTime("");
+    setAppliedText({
+      eventType: "",
+      actorId: "",
+      startTime: "",
+      endTime: "",
+    });
     setOffset(0);
   }
 
@@ -225,7 +244,9 @@ export function AuditExplorerPanel({ token, onUnauthorized }: AuditExplorerPanel
         {loading ? "Loading audit events..." : `Showing ${events.length} of ${total} matching event(s).`}
       </div>
 
-      {!loading && events.length === 0 ? (
+      {loading && events.length === 0 ? (
+        <div className="empty-state">Loading audit events...</div>
+      ) : !loading && events.length === 0 ? (
         <div className="empty-state">No audit events match the selected filters.</div>
       ) : (
         <div className="table-wrap" tabIndex={0} aria-label="Audit events table">

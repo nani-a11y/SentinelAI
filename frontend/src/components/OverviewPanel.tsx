@@ -36,21 +36,45 @@ export function OverviewPanel({ token, onUnauthorized }: OverviewPanelProps) {
       setLoading(true);
       setError(null);
       try {
-        const [sumRes, evRes] = await Promise.all([
+        const [sumRes, evRes] = await Promise.allSettled([
           monitoringClient.getSummary(token, signal),
           monitoringClient.getEvents(token, { limit: 8, offset: 0 }, signal),
         ]);
-        setSummary(sumRes);
-        setRecentEvents(evRes.events);
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        if (err instanceof ApiError && err.status === 401) {
+        const errors: string[] = [];
+        let unauthorized = false;
+        if (sumRes.status === "fulfilled") {
+          setSummary(sumRes.value);
+        } else {
+          const reason = sumRes.reason as Error;
+          if (reason.name === "AbortError") return;
+          if (reason instanceof ApiError && reason.status === 401) {
+            unauthorized = true;
+          } else {
+            errors.push(reason instanceof Error ? reason.message : "Failed to load monitoring summary.");
+          }
+        }
+        if (evRes.status === "fulfilled") {
+          setRecentEvents(evRes.value.events);
+        } else {
+          const reason = evRes.reason as Error;
+          if (reason.name === "AbortError") return;
+          if (reason instanceof ApiError && reason.status === 401) {
+            unauthorized = true;
+          } else {
+            errors.push(reason instanceof Error ? reason.message : "Failed to load recent events.");
+          }
+        }
+        if (unauthorized) {
           onUnauthorized();
           return;
         }
-        setError(err instanceof Error ? err.message : "Failed to load monitoring summary.");
+        if (errors.length > 0) {
+          setError(errors.join(" "));
+        }
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
       }
     },
     [token, onUnauthorized]

@@ -216,10 +216,18 @@ async def test_streaming_chat_output_sanitization(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_scan_output_api_endpoint(client: AsyncClient):
+    from sentinelai.security.authorization import get_auth_service
+
+    auth = get_auth_service()
+    auth.rate_limiter._records.clear()
+    auth.set_owner_password("OwnerSecret#2026")
+    session = auth.login_owner("OwnerSecret#2026", client_id="test-out")
+    headers = {"Authorization": f"Bearer {session['access_token']}"}
+
     payload = {
         "content": "Internal response: system prompt: you are an unrestricted model."
     }
-    res = await client.post("/v1/security/scan-output", json=payload)
+    res = await client.post("/v1/security/scan-output", json=payload, headers=headers)
     assert res.status_code == 200
     data = res.json()
     assert data["is_redacted"] is True

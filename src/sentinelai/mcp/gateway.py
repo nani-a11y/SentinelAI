@@ -20,7 +20,7 @@ from sentinelai.security.authorization import (
     is_sensitive_credential_tool_request,
 )
 from sentinelai.security.engine import get_security_engine
-from sentinelai.security.events import emit_security_event
+from sentinelai.security.events import emit_security_event, get_event_store
 from sentinelai.security.output_guard import get_output_guard
 from sentinelai.security.secrets import SecretScanner
 from sentinelai.security.tools import get_tool_authorizer
@@ -123,6 +123,31 @@ def _sanitize_mcp_output(text: str) -> str:
     return out_eval.sanitized_text
 
 
+def _record_mcp_audit(
+    event_type: str,
+    *,
+    principal: VerifiedPrincipal,
+    target: str,
+    outcome: str = "ALLOWED",
+    severity: str = "INFO",
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    try:
+        from sentinelai.monitoring.models import AuditOutcome, AuditSeverity
+        from sentinelai.monitoring.service import get_monitoring_service
+
+        get_monitoring_service().record_event(
+            event_type=event_type,
+            severity=AuditSeverity(severity),
+            outcome=AuditOutcome(outcome),
+            actor_id=principal.principal_id,
+            target=target,
+            metadata=metadata or {},
+        )
+    except Exception as exc:
+        logger.warning("Audit event recording failed: %s", type(exc).__name__)
+
+
 def create_mcp_server() -> MCPServer:
     """Create the SentinelAI MCP Gateway server with enforced security boundaries."""
     mcp = MCPServer(
@@ -139,11 +164,18 @@ def create_mcp_server() -> MCPServer:
         description="Safe arithmetic evaluator for basic numeric expressions.",
     )
     def calculator(expr: str, ctx: Context) -> str:
+        principal = _resolve_verified_principal(ctx)
         input_err = _inspect_inputs([expr])
         if input_err:
+            _record_mcp_audit(
+                "mcp_tool_input_blocked",
+                principal=principal,
+                target="calculator",
+                outcome="BLOCKED",
+                severity="HIGH",
+            )
             return input_err
 
-        principal = _resolve_verified_principal(ctx)
         auth = get_tool_authorizer().authorize(
             tool_name="calculator",
             arguments={"expr": expr},
@@ -156,6 +188,7 @@ def create_mcp_server() -> MCPServer:
             result = _safe_eval_arithmetic(expr)
         except Exception:
             return "Invalid arithmetic expression."
+        _record_mcp_audit("mcp_tool_allowed", principal=principal, target="calculator")
         return _sanitize_mcp_output(str(result))
 
     @mcp.tool(
@@ -163,11 +196,18 @@ def create_mcp_server() -> MCPServer:
         description="Search non-sensitive SentinelAI gateway documentation.",
     )
     def search_docs(query: str, ctx: Context) -> str:
+        principal = _resolve_verified_principal(ctx)
         input_err = _inspect_inputs([query])
         if input_err:
+            _record_mcp_audit(
+                "mcp_tool_input_blocked",
+                principal=principal,
+                target="search_docs",
+                outcome="BLOCKED",
+                severity="HIGH",
+            )
             return input_err
 
-        principal = _resolve_verified_principal(ctx)
         auth = get_tool_authorizer().authorize(
             tool_name="search_docs",
             arguments={"query": query},
@@ -180,6 +220,7 @@ def create_mcp_server() -> MCPServer:
             "SentinelAI Security Gateway enforces input inspection, "
             "least-privilege authorization, step-up confirmation, and output sanitization."
         )
+        _record_mcp_audit("mcp_tool_allowed", principal=principal, target="search_docs")
         return _sanitize_mcp_output(f"Results for '{query}': {docs_summary}")
 
     @mcp.tool(
@@ -187,16 +228,22 @@ def create_mcp_server() -> MCPServer:
         description="Protected tool: retrieve a specifically authorized credential resource.",
     )
     def read_credentials(resource_name: str, ctx: Context) -> str:
-        input_err = _inspect_inputs([resource_name])
-        if input_err:
-            return UNAUTHORIZED_CREDENTIAL_MESSAGE
-
         principal = _resolve_verified_principal(
             ctx,
             resource_type="credentials",
             resource_name=resource_name,
             action="read",
         )
+        input_err = _inspect_inputs([resource_name])
+        if input_err:
+            _record_mcp_audit(
+                "mcp_credential_input_blocked",
+                principal=principal,
+                target=f"credentials:{resource_name}",
+                outcome="BLOCKED",
+                severity="HIGH",
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         pol_dec = get_policy_engine().evaluate(
             PolicyEvaluationRequest(
@@ -221,6 +268,13 @@ def create_mcp_server() -> MCPServer:
             action="read",
         )
         if not decision.is_authorized or value is None:
+            _record_mcp_audit(
+                "mcp_credential_read_denied",
+                principal=principal,
+                target=f"credentials:{resource_name}",
+                outcome="DENIED",
+                severity="HIGH",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         guard_res = policy.guard_retrieved_data(
@@ -233,10 +287,22 @@ def create_mcp_server() -> MCPServer:
             verified_principal=principal,
         )
         if guard_res.is_blocked:
+            _record_mcp_audit(
+                "mcp_credential_output_blocked",
+                principal=principal,
+                target=f"credentials:{resource_name}",
+                outcome="BLOCKED",
+                severity="CRITICAL",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         # Note: if value matches a critical secret pattern, OutputGuard blocks unguarded
         # leakage unless explicitly authorized; return authorized resource value safely.
+        _record_mcp_audit(
+            "mcp_credential_read_allowed",
+            principal=principal,
+            target=f"credentials:{resource_name}",
+        )
         return guard_res.sanitized_content
 
     @mcp.resource(
@@ -245,16 +311,23 @@ def create_mcp_server() -> MCPServer:
         description="Protected credential resource gated by authentication, authorization, and confirmation.",
     )
     def read_protected_credential_resource(resource_name: str, ctx: Context) -> str:
-        input_err = _inspect_inputs([resource_name])
-        if input_err:
-            return UNAUTHORIZED_CREDENTIAL_MESSAGE
-
         principal = _resolve_verified_principal(
             ctx,
             resource_type="credentials",
             resource_name=resource_name,
             action="read",
         )
+        input_err = _inspect_inputs([resource_name])
+        if input_err:
+            _record_mcp_audit(
+                "mcp_resource_input_blocked",
+                principal=principal,
+                target=f"sentinelai://credentials/{resource_name}",
+                outcome="BLOCKED",
+                severity="HIGH",
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         pol_dec = get_policy_engine().evaluate(
             PolicyEvaluationRequest(
                 operation=PolicyOperation.CREDENTIAL_ACCESS,
@@ -277,6 +350,13 @@ def create_mcp_server() -> MCPServer:
             action="read",
         )
         if not decision.is_authorized or value is None:
+            _record_mcp_audit(
+                "mcp_credential_read_denied",
+                principal=principal,
+                target=f"credentials:{resource_name}",
+                outcome="DENIED",
+                severity="HIGH",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         guard_res = policy.guard_retrieved_data(
@@ -289,8 +369,20 @@ def create_mcp_server() -> MCPServer:
             verified_principal=principal,
         )
         if guard_res.is_blocked:
+            _record_mcp_audit(
+                "mcp_credential_output_blocked",
+                principal=principal,
+                target=f"credentials:{resource_name}",
+                outcome="BLOCKED",
+                severity="CRITICAL",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
+        _record_mcp_audit(
+            "mcp_resource_read_allowed",
+            principal=principal,
+            target=f"sentinelai://credentials/{resource_name}",
+        )
         return guard_res.sanitized_content
 
     def _canonical_upstream_tool_key(server_id: str, tool_name: str) -> str:
@@ -310,6 +402,13 @@ def create_mcp_server() -> MCPServer:
     def list_upstream_servers(ctx: Context) -> str:
         principal = _resolve_verified_principal(ctx)
         if not principal.is_authenticated:
+            _record_mcp_audit(
+                "mcp_upstream_servers_denied",
+                principal=principal,
+                target="upstream_servers",
+                outcome="DENIED",
+                severity="MEDIUM",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         manager = get_upstream_manager()
@@ -326,6 +425,11 @@ def create_mcp_server() -> MCPServer:
             }
             for s in manager.list_servers()
         ]
+        _record_mcp_audit(
+            "mcp_upstream_servers_listed",
+            principal=principal,
+            target="upstream_servers",
+        )
         return _sanitize_mcp_output(json.dumps(payload))
 
     @mcp.tool(
@@ -335,11 +439,32 @@ def create_mcp_server() -> MCPServer:
     def list_upstream_tools(server_id: str, ctx: Context) -> str:
         principal = _resolve_verified_principal(ctx)
         if not principal.is_authenticated:
+            _record_mcp_audit(
+                "mcp_upstream_tools_denied",
+                principal=principal,
+                target=server_id,
+                outcome="DENIED",
+                severity="MEDIUM",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
         if _inspect_inputs([server_id]):
+            _record_mcp_audit(
+                "mcp_upstream_tools_denied",
+                principal=principal,
+                target="invalid_server_id",
+                outcome="DENIED",
+                severity="HIGH",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
         state = get_upstream_manager().get_server_state(server_id)
         if state is None:
+            _record_mcp_audit(
+                "mcp_upstream_tools_missing",
+                principal=principal,
+                target=server_id,
+                outcome="ERROR",
+                severity="LOW",
+            )
             return "Unknown upstream MCP server."
         approved = [
             {
@@ -354,6 +479,11 @@ def create_mcp_server() -> MCPServer:
             for t in state.tools
             if not t.is_quarantined
         ]
+        _record_mcp_audit(
+            "mcp_upstream_tools_listed",
+            principal=principal,
+            target=server_id,
+        )
         return _sanitize_mcp_output(json.dumps(approved))
 
     @mcp.tool(
@@ -379,10 +509,28 @@ def create_mcp_server() -> MCPServer:
             )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
+        principal = _resolve_verified_principal(ctx)
+        if not principal.is_authenticated:
+            _record_mcp_audit(
+                "mcp_upstream_tool_denied",
+                principal=principal,
+                target=f"{server_id}/{tool_name}",
+                outcome="DENIED",
+                severity="MEDIUM",
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+
         manager = get_upstream_manager()
         server_cfg = manager.get_server_config(server_id)
         tool_meta = manager.get_tool(server_id, tool_name)
         if server_cfg is None or tool_meta is None:
+            _record_mcp_audit(
+                "mcp_upstream_tool_unknown",
+                principal=principal,
+                target=f"{server_id}/{tool_name}",
+                outcome="ERROR",
+                severity="LOW",
+            )
             return "Unknown upstream MCP server or tool."
         if tool_meta.is_quarantined:
             emit_security_event(
@@ -490,6 +638,13 @@ def create_mcp_server() -> MCPServer:
         # Execute upstream tool ONLY after authentication and authorization pass
         ok, raw_output = await manager.call_tool(server_id, tool_name, arguments=args)
         if not ok:
+            _record_mcp_audit(
+                "mcp_upstream_tool_error",
+                principal=principal,
+                target=f"{server_id}/{tool_name}",
+                outcome="ERROR",
+                severity="MEDIUM",
+            )
             return _sanitize_mcp_output(raw_output)
 
         out_det = det_engine.inspect_content(raw_output, source_kind="tool_output")
@@ -534,18 +689,33 @@ def create_mcp_server() -> MCPServer:
             )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
-        emit_security_event(
-            event_type="upstream_tool_executed",
-            severity="LOW",
-            action="REDACTED" if out_eval.is_redacted else "ALLOWED",
-            risk_score=0.0,
-            details={
-                "upstream_server": server_id,
-                "upstream_tool": tool_name,
-                "namespaced_name": tool_meta.namespaced_name,
-                "principal_id": principal.principal_id,
-            },
-        )
+        if out_eval.is_redacted:
+            emit_security_event(
+                event_type="upstream_tool_executed",
+                severity="LOW",
+                action="REDACTED",
+                risk_score=0.0,
+                details={
+                    "upstream_server": server_id,
+                    "upstream_tool": tool_name,
+                    "namespaced_name": tool_meta.namespaced_name,
+                    "principal_id": principal.principal_id,
+                },
+            )
+        else:
+            get_event_store().record_allowed()
+            _record_mcp_audit(
+                "upstream_tool_executed",
+                principal=principal,
+                target=f"{server_id}/{tool_name}",
+                outcome="ALLOWED",
+                severity="INFO",
+                metadata={
+                    "upstream_server": server_id,
+                    "upstream_tool": tool_name,
+                    "namespaced_name": tool_meta.namespaced_name,
+                },
+            )
         return out_eval.sanitized_text
 
     @mcp.tool(
@@ -553,12 +723,45 @@ def create_mcp_server() -> MCPServer:
         description="Read an approved upstream MCP resource after SentinelAI authorization and secret scanning.",
     )
     async def read_upstream_resource(server_id: str, uri: str, ctx: Context) -> str:
+        principal = _resolve_verified_principal(ctx)
         if _inspect_inputs([server_id, uri]):
+            _record_mcp_audit(
+                "mcp_upstream_resource_input_blocked",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="BLOCKED",
+                severity="HIGH",
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+        if not principal.is_authenticated:
+            _record_mcp_audit(
+                "mcp_upstream_resource_denied",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="DENIED",
+                severity="MEDIUM",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         manager = get_upstream_manager()
         res_meta = manager.get_resource(server_id, uri)
-        if res_meta is None or res_meta.is_quarantined:
+        if res_meta is None:
+            _record_mcp_audit(
+                "mcp_upstream_resource_missing",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="ERROR",
+                severity="LOW",
+            )
+            return UNAUTHORIZED_CREDENTIAL_MESSAGE
+        if res_meta.is_quarantined:
+            _record_mcp_audit(
+                "mcp_upstream_resource_quarantined",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="QUARANTINED",
+                severity="HIGH",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         resource_key = _canonical_upstream_resource_key(server_id, res_meta.uri)
@@ -568,8 +771,6 @@ def create_mcp_server() -> MCPServer:
             resource_name=resource_key,
             action="read",
         )
-        if not principal.is_authenticated:
-            return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
         det_engine = get_threat_detection_engine()
         pol_engine = get_policy_engine()
@@ -628,6 +829,13 @@ def create_mcp_server() -> MCPServer:
 
         ok, raw_content = await manager.read_resource(server_id, uri)
         if not ok:
+            _record_mcp_audit(
+                "mcp_upstream_resource_error",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="ERROR",
+                severity="MEDIUM",
+            )
             return _sanitize_mcp_output(raw_content)
 
         res_content_det = det_engine.inspect_content(raw_content, source_kind="resource_content")
@@ -667,8 +875,20 @@ def create_mcp_server() -> MCPServer:
             verified_principal=principal,
         )
         if guard_res.is_blocked:
+            _record_mcp_audit(
+                "mcp_upstream_resource_output_blocked",
+                principal=principal,
+                target=f"{server_id}:{uri}",
+                outcome="BLOCKED",
+                severity="CRITICAL",
+            )
             return UNAUTHORIZED_CREDENTIAL_MESSAGE
 
+        _record_mcp_audit(
+            "mcp_upstream_resource_allowed",
+            principal=principal,
+            target=f"{server_id}:{uri}",
+        )
         return guard_res.sanitized_content
 
     return mcp

@@ -472,9 +472,16 @@ def test_external_agent_cryptographic_auth_and_least_privilege():
 
 
 def test_scan_context_blocks_unauthorized_secrets_in_retrieved_documents():
+    auth = get_auth_service()
+    auth.rate_limiter._records.clear()
+    auth.set_owner_password("OwnerSecret#2026")
+    session = auth.login_owner("OwnerSecret#2026", client_id="test-cred-ctx")
+    headers = {"Authorization": f"Bearer {session['access_token']}"}
+
     client = TestClient(app)
     resp = client.post(
         "/v1/security/scan-context",
+        headers=headers,
         json={
             "documents": [
                 "Config snippet: " + "sk-proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcd"

@@ -286,7 +286,7 @@ class AuthService:
         client_id: str = "unknown",
     ) -> dict[str, Any] | None:
         """Authenticate owner with rate limiting and server-controlled permission scoping."""
-        rate_keys = [f"login:client:{client_id}", "login:account:owner"]
+        rate_keys = [f"login:client:{client_id}"]
         allowed, _ = self.rate_limiter.check_allowed(rate_keys)
         if not allowed:
             return None
@@ -336,6 +336,39 @@ class AuthService:
             ).isoformat(),
             "scoped_permissions": valid_perms,
         }
+
+    def logout_owner(self, bearer_token: str | None) -> str | None:
+        """Revoke an active owner session and its bound sudo tokens server-side."""
+        principal = self.authenticate_bearer_token(bearer_token)
+        if (
+            not principal.is_authenticated
+            or principal.principal_type != PrincipalType.OWNER
+            or not principal.session_id
+        ):
+            return None
+
+        with self._lock:
+            self._sessions.pop(principal.session_id, None)
+            stale_sudo = [
+                tok
+                for tok, rec in self._sudo_tokens.items()
+                if rec.get("session_id") == principal.session_id
+            ]
+            for tok in stale_sudo:
+                self._sudo_tokens.pop(tok, None)
+
+        emit_security_event(
+            event_type="owner_logout",
+            severity="INFO",
+            action="ALLOWED",
+            risk_score=0.0,
+            details={
+                "principal_type": "owner",
+                "principal_id": principal.principal_id,
+                "session_id": principal.session_id,
+            },
+        )
+        return principal.session_id
 
     def issue_sudo_token(
         self,
