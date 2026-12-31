@@ -1,6 +1,7 @@
 import { useCallback, useState, type KeyboardEvent } from "react";
 import { AlertsPanel } from "./components/AlertsPanel";
 import { AuditExplorerPanel } from "./components/AuditExplorerPanel";
+import { GatewayHero } from "./components/GatewayHero";
 import { IntegrityPanel } from "./components/IntegrityPanel";
 import { LoginPanel } from "./components/LoginPanel";
 import { OverviewPanel } from "./components/OverviewPanel";
@@ -17,16 +18,19 @@ const TABS: Array<{ id: TabId; label: string }> = [
 export function App() {
   // Bearer token is stored strictly in React in-memory state (never localStorage/sessionStorage).
   const [token, setToken] = useState<string | null>(null);
+  const [showSignIn, setShowSignIn] = useState(false);
   const [sessionMessage, setSessionMessage] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
 
   const handleUnauthorized = useCallback(() => {
     setToken(null);
+    setShowSignIn(true);
     setSessionMessage("Session expired or unauthorized. Please sign in again.");
   }, []);
 
   const handleSignOut = useCallback(() => {
     setToken(null);
+    setShowSignIn(false);
     setSessionMessage(null);
   }, []);
 
@@ -42,6 +46,10 @@ export function App() {
   }
 
   if (!token) {
+    if (!showSignIn) {
+      return <GatewayHero onOpenSignIn={() => setShowSignIn(true)} />;
+    }
+
     return (
       <div className="app-shell">
         <a href="#main-content" className="skip-link">
@@ -51,9 +59,11 @@ export function App() {
           <LoginPanel
             onAuthenticated={(tok) => {
               setSessionMessage(null);
+              setShowSignIn(false);
               setToken(tok);
             }}
             sessionMessage={sessionMessage}
+            onBack={() => setShowSignIn(false)}
           />
         </main>
       </div>
